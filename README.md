@@ -135,7 +135,22 @@ desktops and through `kioslaverc` on KDE Plasma; per-app routing reads the
 same password prompt the other platforms get from their own systems. The
 releases are built by GitHub Actions when a `desktop-*` release is published:
 DMGs for macOS (arm64 and Intel), an NSIS installer for Windows, and an
-AppImage, a deb and an rpm for Linux x64.
+AppImage, a deb, an rpm and a pacman package for Linux x64.
+
+On Arch the pacman package installs in one step, no packaging tool needed:
+
+```bash
+sudo pacman -U freeport-<version>-linux-x64.pkg.tar.zst
+```
+
+## The local proxy ports
+
+While Freeport is connected it serves a SOCKS5 proxy on `127.0.0.1:1819` and
+an HTTP proxy on `127.0.0.1:1820`; both are editable in Settings, and the
+system-proxy, per-app and TUN modes all point at the same pair. Any client
+that speaks SOCKS5 can ride the tunnel through that port — set it to
+`socks5://127.0.0.1:1819` (that is how the Happ app is meant to be pointed
+at Freeport) — and its traffic moves through Freeport's core like the rest.
 
 ## Layout
 

@@ -69,9 +69,10 @@ jobs:
         uses: ilammy/setup-nasm@v1
 
       # Tauri's Linux build links the GTK/WebKit stack it runs against,
-      # and AppImage bundling wants patchelf and file(1).
+      # AppImage bundling wants patchelf and file(1), and the pacman
+      # package step compresses with zstd.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf file
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf file zstd
 
       - name: Core sources
         run: freeport/desktop/scripts/fetch-core.sh
@@ -121,6 +122,14 @@ jobs:
             cp "$bundle"/appimage/*.AppImage "$out/freeport-$version-linux-x64.AppImage"
             cp "$bundle"/deb/*.deb "$out/freeport-$version-linux-x64.deb"
             cp "$bundle"/rpm/*.rpm "$out/freeport-$version-linux-x64.rpm"
+            # Tauri's pacman bundler only emits a PKGBUILD for makepkg, so
+            # the compiled Arch package is assembled here instead.
+            python3 freeport/desktop/scripts/package-pacman.py \
+              --version "$version" \
+              --binary "freeport/desktop/target/${{ matrix.target }}/release" \
+              --icons freeport/desktop/app/icons \
+              --license freeport/LICENSE \
+              --out "$out/freeport-$version-linux-x64.pkg.tar.zst"
           else
             cp "$bundle"/dmg/*.dmg "$out/freeport-$version-${{ matrix.name }}.dmg"
           fi

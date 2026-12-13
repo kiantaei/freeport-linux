@@ -12,7 +12,12 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{disable, enable, left_on};
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{disable, enable, left_on};
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 mod unsupported {
     use anyhow::{bail, Result};
 
@@ -28,5 +33,5 @@ mod unsupported {
         false
     }
 }
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub use unsupported::{disable, enable, left_on};

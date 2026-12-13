@@ -1,5 +1,6 @@
-//! Freeport for Windows and macOS: the engine in process, a window that
-//! shows it, and a tray icon that keeps it running with the window closed.
+//! Freeport for Windows, macOS and Linux: the engine in process, a window
+//! that shows it, and a tray icon that keeps it running with the window
+//! closed.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

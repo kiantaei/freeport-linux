@@ -77,15 +77,20 @@ pub fn open(path: &str, route: Route) -> Result<()> {
 }
 
 /// Where the chosen app's programs live, for TUN mode to match them by:
-/// the bundle on macOS, the shortcut's .exe on Windows.
+/// the bundle on macOS, the shortcut's .exe on Windows, the launcher's
+/// command on Linux.
 pub fn program_of(path: &str) -> Option<String> {
     #[cfg(windows)]
     {
         return shortcut(Path::new(path)).ok().map(|(target, _, _)| target);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
         Some(path.to_string()).filter(|p| Path::new(p).exists())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        desktop_program(path)
     }
 }
 
@@ -214,17 +219,193 @@ fn launch(shortcut_path: &Path, route: Route) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+/// Linux: chosen apps are .desktop launchers, from the system's, the
+/// Flatpak exports', and the user's own application folders.
+#[cfg(target_os = "linux")]
+fn roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    match std::env::var_os("XDG_DATA_DIRS") {
+        Some(dirs) => roots.extend(std::env::split_paths(&dirs).map(|dir| dir.join("applications"))),
+        None => {
+            roots.push(PathBuf::from("/usr/share/applications"));
+            roots.push(PathBuf::from("/usr/local/share/applications"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(home.join(".local/share/applications"));
+        roots.push(home.join(".local/share/flatpak/exports/share/applications"));
+    }
+    roots.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    roots
+}
+
+#[cfg(target_os = "linux")]
+fn scan(dir: &Path, depth: u8) -> Vec<App> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "desktop") {
+                launcher(&path).map(|app| vec![app]).unwrap_or_default()
+            } else if depth < 1 && path.is_dir() {
+                scan(&path, depth + 1)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+/// The app a .desktop file opens, when it is a graphical launcher at all:
+/// hidden, console-only and DBus-activated entries are skipped.
+#[cfg(target_os = "linux")]
+fn launcher(path: &Path) -> Option<App> {
+    let entry = parse_desktop_entry(&std::fs::read_to_string(path).ok()?)?;
+    entry.exec?;
+    Some(App { name: entry.name?, path: path.to_string_lossy().into() })
+}
+
+/// The parts of a `[Desktop Entry]` section Freeport needs. Keys of any
+/// other section — actions, shortcuts — are not the app itself.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DesktopEntry {
+    name: Option<String>,
+    exec: Option<String>,
+    hidden: bool,
+    no_display: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_desktop_entry(text: &str) -> Option<DesktopEntry> {
+    let mut entry = DesktopEntry::default();
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = line == "[Desktop Entry]";
+            continue;
+        }
+        if !inside || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        match key.trim() {
+            "Name" => entry.name = Some(value.to_string()),
+            "Exec" => entry.exec = Some(value.to_string()),
+            "Hidden" => entry.hidden = value.eq_ignore_ascii_case("true"),
+            "NoDisplay" => entry.no_display = value.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    match entry.hidden || entry.no_display || entry.name.is_none() || entry.exec.is_none() {
+        true => None,
+        false => Some(entry),
+    }
+}
+
+/// Splits an `Exec=` value into its program and arguments, with the Desktop
+/// Entry spec's quotes, escapes and %field codes taken apart.
+#[cfg(target_os = "linux")]
+fn parse_exec(exec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in exec.chars() {
+        if escaped {
+            current.push(c);
+            escaped = false;
+        } else {
+            match c {
+                '\\' => escaped = true,
+                '"' => quoted = !quoted,
+                ' ' | '\t' if !quoted => {
+                    if !current.is_empty() {
+                        args.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(c),
+            }
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args.iter().map(|arg| without_field_codes(arg)).filter(|arg| !arg.is_empty()).collect()
+}
+
+/// The launcher's own placeholders — %f, %U and friends — never stand for
+/// the app's arguments, and %% is one %.
+#[cfg(target_os = "linux")]
+fn without_field_codes(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    let mut chars = arg.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some(code) if code.is_ascii_alphanumeric() => {}
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn launch(desktop_path: &Path, route: Route) -> Result<()> {
+    let entry = parse_desktop_entry(&std::fs::read_to_string(desktop_path).context("could not read the app launcher")?)
+        .context("this app cannot be opened through Freeport")?;
+    let args = parse_exec(&entry.exec.context("this app cannot be opened through Freeport")?);
+    let (program, rest) = args.split_first().context("this app cannot be opened through Freeport")?;
+    let name = entry.name.unwrap_or_else(|| stem(desktop_path));
+    Command::new(program).args(rest).envs(route.env()).args(route.args()).spawn().with_context(|| format!("{name} did not open"))?;
+    Ok(())
+}
+
+/// The program a launcher starts, resolved on the PATH when it is a bare
+/// name (`env`, Flatpak's `flatpak run`): TUN mode matches processes by
+/// their real paths, not the launcher that asked for them.
+#[cfg(target_os = "linux")]
+fn desktop_program(desktop_path: &str) -> Option<String> {
+    let entry = parse_desktop_entry(&std::fs::read_to_string(desktop_path).ok()?)?;
+    let program = parse_exec(&entry.exec?).into_iter().next()?;
+    if Path::new(&program).is_absolute() {
+        return Some(program);
+    }
+    resolve_on_path(&program)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_on_path(program: &str) -> Option<String> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(program))
+        .find(|path| path.exists())
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn roots() -> Vec<PathBuf> {
     Vec::new()
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn scan(_dir: &Path, _depth: u8) -> Vec<App> {
     Vec::new()
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn launch(_app: &Path, _route: Route) -> Result<()> {
     bail!("per-app proxy is not supported here")
 }
@@ -265,5 +446,31 @@ mod tests {
         assert_eq!(route_for(&except), Route::Direct);
         let tun_only = freeport_engine::settings::Settings { proxy_per_app: false, ..base };
         assert_eq!(route_for(&tun_only), Route::Plain);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_lines_split_with_quotes_escapes_and_field_codes() {
+        assert_eq!(parse_exec("/usr/bin/code %f"), vec!["/usr/bin/code"]);
+        assert_eq!(
+            parse_exec("flatpak run --branch=stable org.mozilla.firefox"),
+            vec!["flatpak", "run", "--branch=stable", "org.mozilla.firefox"]
+        );
+        assert_eq!(parse_exec("tool \"two words\" %U"), vec!["tool", "two words"]);
+        assert_eq!(parse_exec("prog %%file"), vec!["prog", "%file"]);
+        assert_eq!(parse_exec(""), Vec::<String>::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_entries_are_read_and_screened() {
+        let entry = parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Firefox\nExec=firefox %u\n").unwrap();
+        assert_eq!(entry.name.as_deref(), Some("Firefox"));
+        assert_eq!(entry.exec.as_deref(), Some("firefox %u"));
+        // Actions, hidden and command-less entries are not the app itself.
+        assert!(parse_desktop_entry("[Desktop Action new]\nName=New\nExec=firefox --new\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nName=Hidden\nExec=x\nHidden=true\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nName=NoDisplay\nExec=x\nNoDisplay=true\n").is_none());
+        assert!(parse_desktop_entry("[Desktop Entry]\nName=NoExec\n").is_none());
     }
 }

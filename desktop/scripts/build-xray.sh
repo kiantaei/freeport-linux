@@ -17,6 +17,8 @@ case "$TARGET" in
   aarch64-apple-darwin) GOOS=darwin; GOARCH=arm64; EXT="" ;;
   x86_64-apple-darwin) GOOS=darwin; GOARCH=amd64; EXT="" ;;
   x86_64-pc-windows-msvc) GOOS=windows; GOARCH=amd64; EXT=".exe" ;;
+  x86_64-unknown-linux-gnu) GOOS=linux; GOARCH=amd64; EXT="" ;;
+  aarch64-unknown-linux-gnu) GOOS=linux; GOARCH=arm64; EXT="" ;;
   *) echo "no xray build for $TARGET" >&2; exit 1 ;;
 esac
 mkdir -p "$WORK" "$ASSETS"

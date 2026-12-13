@@ -127,6 +127,24 @@ pub async fn clipboard_text() -> Result<String, String> {
         .map_err(|error| format!("could not read the clipboard: {error}"))
 }
 
+/// Linux answers through whatever the session has: Wayland's `wl-paste`,
+/// or X11's `xclip` and `xsel`.
+#[cfg(target_os = "linux")]
+fn read_clipboard() -> std::io::Result<String> {
+    let attempts: [(&str, &[&str]); 3] =
+        [("wl-paste", &[]), ("xclip", &["-selection", "clipboard", "-o"]), ("xsel", &["--clipboard", "--output"])];
+    for (program, args) in attempts {
+        if let Ok(out) = std::process::Command::new(program).args(args).output() {
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no clipboard tool found"))
+}
+
+/// Reads the clipboard on macOS, Windows and anything else that has xclip.
+#[cfg(not(target_os = "linux"))]
 fn read_clipboard() -> std::io::Result<String> {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("pbpaste");

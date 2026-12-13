@@ -2,8 +2,8 @@
 //! traffic, or only chosen apps', and hands it to Freeport's SOCKS port, for
 //! programs that ignore proxy settings. sing-box runs the interface; creating
 //! one needs administrator rights, so it starts behind the system's own
-//! password prompt (macOS) or UAC (Windows), under a small watchdog that
-//! stops it when Freeport asks or exits.
+//! password prompt (macOS, Linux through polkit) or UAC (Windows), under a
+//! small watchdog that stops it when Freeport asks or exits.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -321,10 +321,22 @@ fn wait_for_pid(dir: &Path, tries: u32) -> Result<()> {
 fn own_paths() -> Vec<String> {
     let mut paths = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
-        // The whole bundle on macOS, the install folder on Windows.
-        let base = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf);
-        if let Some(dir) = base.or_else(|| exe.parent().map(Path::to_path_buf)) {
-            paths.push(dir.to_string_lossy().into_owned());
+        #[cfg(target_os = "linux")]
+        {
+            // Only the exact program: installed it lives in /usr/bin, whose
+            // whole folder would sweep in every tool on the system. An
+            // AppImage's temporary mount counts as a folder instead.
+            let mount = exe.parent().filter(|p| p.starts_with("/tmp/.mount_"));
+            let base = mount.map(Path::to_path_buf).unwrap_or(exe);
+            paths.push(base.to_string_lossy().into_owned());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // The whole bundle on macOS, the install folder on Windows.
+            let base = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf);
+            if let Some(dir) = base.or_else(|| exe.parent().map(Path::to_path_buf)) {
+                paths.push(dir.to_string_lossy().into_owned());
+            }
         }
     }
     if let Ok(data) = settings::data_dir() {
@@ -374,12 +386,13 @@ fn quote_sh(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
-#[cfg(target_os = "macos")]
-fn elevate(dir: &Path, binary: &Path, config: &Path, files: &Files) -> Result<()> {
-    let (stop, pid, reload) = (&files.stop, &files.pid, &files.reload);
+/// The shell watchdog macOS and Linux both run elevated: it starts sing-box,
+/// restarts it on `reload`, stops it on `stop`, and ends when Freeport ($6)
+/// quits or `quit` appears. Lives until Freeport quits, so a reload, a
+/// reconnect or a new set of apps never asks for rights again.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_watchdog(dir: &Path) -> Result<PathBuf> {
     let watchdog = dir.join("watchdog.sh");
-    // Lives until Freeport quits: `stop` halts sing-box, `reload` starts it
-    // again with the current configuration, `quit` ends the watchdog.
     fs::write(
         &watchdog,
         "#!/bin/sh\n\
@@ -396,20 +409,34 @@ fn elevate(dir: &Path, binary: &Path, config: &Path, files: &Files) -> Result<()
          halt\n\
          rm -f \"$3\" \"$7\" \"$8\" \"$9\"\n",
     )?;
-    let log = dir.join("singbox.log");
-    let command = format!(
+    Ok(watchdog)
+}
+
+/// The full command line the watchdog is started with, shared by the two
+/// shells that run it: binary, config, stop, pid, log, Freeport's pid,
+/// reload, the watchdog's own pid file and quit.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn watchdog_command(dir: &Path, binary: &Path, config: &Path, files: &Files) -> Result<String> {
+    let (stop, pid, reload) = (&files.stop, &files.pid, &files.reload);
+    let watchdog = write_watchdog(dir)?;
+    Ok(format!(
         "/bin/sh {} {} {} {} {} {} {} {} {} {} >/dev/null 2>&1 &",
         quote_sh(&watchdog),
         quote_sh(binary),
         quote_sh(config),
         quote_sh(stop),
         quote_sh(pid),
-        quote_sh(&log),
+        quote_sh(&dir.join("singbox.log")),
         std::process::id(),
         quote_sh(reload),
         quote_sh(&files.helper),
         quote_sh(&files.quit)
-    );
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn elevate(dir: &Path, binary: &Path, config: &Path, files: &Files) -> Result<()> {
+    let command = watchdog_command(dir, binary, config, files)?;
     let script = format!(
         "do shell script \"{}\" with prompt \"Freeport needs your password to turn on TUN mode.\" with administrator privileges",
         command.replace('\\', "\\\\").replace('"', "\\\"")
@@ -419,6 +446,39 @@ fn elevate(dir: &Path, binary: &Path, config: &Path, files: &Files) -> Result<()
         bail!("administrator rights were not given");
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn elevate(dir: &Path, binary: &Path, config: &Path, files: &Files) -> Result<()> {
+    let command = watchdog_command(dir, binary, config, files)?;
+    // Started from a root shell, there is nobody to ask and nothing to ask for.
+    if is_root() {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .process_group(0)
+            .spawn()
+            .context("could not start the TUN helper")?;
+        return Ok(());
+    }
+    // The desktop's password prompt comes from polkit's agent, which every
+    // desktop session runs; pkexec is what it answers for.
+    let out = std::process::Command::new("pkexec")
+        .args(["/bin/sh", "-c", &command])
+        .output()
+        .context("could not ask for administrator rights (is pkexec installed?)")?;
+    if !out.status.success() {
+        bail!("administrator rights were not given");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_root() -> bool {
+    // SAFETY: geteuid only reads this process's own user id.
+    let euid = unsafe { libc::geteuid() };
+    euid == 0
 }
 
 #[cfg(windows)]
@@ -469,7 +529,7 @@ fn elevate(dir: &Path, binary: &Path, config: &Path, files: &Files) -> Result<()
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn elevate(_: &Path, _: &Path, _: &Path, _: &Files) -> Result<()> {
     bail!("TUN mode is not supported here")
 }

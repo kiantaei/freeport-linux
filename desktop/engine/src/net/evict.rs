@@ -44,10 +44,30 @@ pub fn holders(port: u16) -> Vec<Holder> {
 
 #[cfg(unix)]
 fn listening_pids(port: u16) -> Vec<u32> {
-    let Ok(out) = Command::new("lsof").args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]).output() else {
-        return Vec::new();
-    };
-    parse_pids(&String::from_utf8_lossy(&out.stdout))
+    let lsof = Command::new("lsof").args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]).output();
+    match lsof {
+        // lsof ran; exit 1 with no output just means nothing listens.
+        Ok(out) => parse_pids(&String::from_utf8_lossy(&out.stdout)),
+        // No lsof on the system: Linux ships `ss`, which reads the same kernel tables.
+        Err(_) => {
+            let out = Command::new("ss").args(["-H", "-lptn", &format!("sport = :{port}")]).output();
+            match out {
+                Ok(out) => parse_ss(&String::from_utf8_lossy(&out.stdout)),
+                Err(_) => Vec::new(),
+            }
+        }
+    }
+}
+
+/// Picks the pids out of `ss -lptn`'s `users:(("name",pid=123,fd=5),...)` columns.
+#[cfg(unix)]
+fn parse_ss(text: &str) -> Vec<u32> {
+    text.lines()
+        .filter_map(|line| line.split("users:(").nth(1))
+        .flat_map(|users| users.split(','))
+        .filter_map(|part| part.trim().strip_prefix("pid="))
+        .filter_map(|rest| rest.split(')').next()?.trim().parse().ok())
+        .collect()
 }
 
 #[cfg(unix)]
@@ -144,6 +164,18 @@ mod tests {
         assert!(is_system(0));
         assert!(is_system(1));
         assert!(!is_system(std::process::id().max(2)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ss_columns_yield_every_pid_of_a_socket() {
+        let text = concat!(
+            "LISTEN 0  128  0.0.0.0:1819  0.0.0.0:*  ",
+            "users:((\"some-vpn\",pid=4021,fd=5),(\"another\",pid=77,fd=6))\n",
+            "LISTEN 0  128  [::]:1819  [::]:*  users:((\"some-vpn\",pid=4021,fd=7))\n",
+        );
+        assert_eq!(parse_ss(text), vec![4021, 77, 4021]);
+        assert_eq!(parse_ss(""), Vec::<u32>::new());
     }
 
     #[cfg(unix)]

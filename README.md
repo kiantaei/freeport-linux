@@ -1,7 +1,7 @@
 # Freeport
 
 A VPN for Cloudflare WARP, built for networks that block it: an Android app
-and a desktop app for Windows and macOS (`desktop/`). Per-app routing,
+and a desktop app for Windows, macOS and Linux (`desktop/`). Per-app routing,
 several transports, and Psiphon, Tor and public V2Ray configs for when
 Cloudflare itself is out of reach.
 
@@ -101,6 +101,41 @@ storePassword=…
 keyAlias=freeport
 keyPassword=…
 ```
+
+## Building the desktop app
+
+The desktop app is Tauri (Rust) in `desktop/`, wrapping the same core the
+Android app carries, as a Rust crate instead of a C library. Needs Rust,
+Go and Node; Linux also wants the GTK/WebKit stack the window runs on:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev \
+  libayatana-appindicator3-dev librsvg2-dev patchelf file
+```
+
+The helper programs are built and embedded first — Psiphon (required), then
+Arti with Snowflake, sing-box and Xray (optional; without them Tor, TUN mode
+and V2Ray report themselves as missing from the build):
+
+```bash
+desktop/scripts/fetch-core.sh
+desktop/scripts/build-psiphon.sh amd64
+desktop/scripts/build-tor.sh x86_64-unknown-linux-gnu
+desktop/scripts/build-singbox.sh x86_64-unknown-linux-gnu
+desktop/scripts/build-xray.sh x86_64-unknown-linux-gnu
+```
+
+```bash
+cd desktop/app && npx -y @tauri-apps/cli@2 build
+```
+
+On Linux the system proxy is set through gsettings on the GNOME-family
+desktops and through `kioslaverc` on KDE Plasma; per-app routing reads the
+`.desktop` launchers; and TUN mode asks polkit for its rights, which is the
+same password prompt the other platforms get from their own systems. The
+releases are built by GitHub Actions when a `desktop-*` release is published:
+DMGs for macOS (arm64 and Intel), an NSIS installer for Windows, and an
+AppImage, a deb and an rpm for Linux x64.
 
 ## Layout
 

@@ -1,6 +1,6 @@
-# Builds Freeport for Windows and macOS and attaches the installers to the
-# release. Runs when a release is published, or by hand from the Actions tab
-# (then the files are left as workflow artifacts).
+# Builds Freeport for Windows, macOS and Linux and attaches the installers
+# to the release. Runs when a release is published, or by hand from the
+# Actions tab (then the files are left as workflow artifacts).
 name: desktop
 
 on:
@@ -32,6 +32,12 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             arch: amd64
+          # ubuntu-22.04, so the binaries run on any glibc from 2.35 on;
+          # a newer runner would quietly raise the floor for everyone.
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            arch: amd64
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -62,6 +68,11 @@ jobs:
       - if: runner.os == 'Windows'
         uses: ilammy/setup-nasm@v1
 
+      # Tauri's Linux build links the GTK/WebKit stack it runs against,
+      # and AppImage bundling wants patchelf and file(1).
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf file
+
       - name: Core sources
         run: freeport/desktop/scripts/fetch-core.sh
 
@@ -90,7 +101,12 @@ jobs:
         working-directory: freeport/desktop/app
         env:
           RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/build
-        run: npx -y @tauri-apps/cli@2 build --target ${{ matrix.target }}
+        run: |
+          # The config's bundle list is the desktop pair's; Linux names its
+          # own here, so the other runners never see Linux-only targets.
+          bundles=""
+          if [ "${{ runner.os }}" = "Linux" ]; then bundles="--bundles appimage,deb,rpm"; fi
+          npx -y @tauri-apps/cli@2 build --target ${{ matrix.target }} $bundles
 
       - name: Collect
         id: collect
@@ -101,6 +117,10 @@ jobs:
           bundle="freeport/desktop/target/${{ matrix.target }}/release/bundle"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "$bundle"/nsis/*.exe "$out/freeport-$version-windows-x64-setup.exe"
+          elif [ "${{ runner.os }}" = "Linux" ]; then
+            cp "$bundle"/appimage/*.AppImage "$out/freeport-$version-linux-x64.AppImage"
+            cp "$bundle"/deb/*.deb "$out/freeport-$version-linux-x64.deb"
+            cp "$bundle"/rpm/*.rpm "$out/freeport-$version-linux-x64.rpm"
           else
             cp "$bundle"/dmg/*.dmg "$out/freeport-$version-${{ matrix.name }}.dmg"
           fi

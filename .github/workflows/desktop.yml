@@ -21,7 +21,9 @@ jobs:
       matrix:
         include:
           - name: macos-arm64
-            os: macos-15
+            # macos-15 (arm64) cancels jobs after ~15 min queued on this
+            # account's runner group; macos-14 serves the same Apple Silicon.
+            os: macos-14
             target: aarch64-apple-darwin
             arch: arm64
           - name: macos-intel

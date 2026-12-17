@@ -2,7 +2,9 @@
 
 A VPN for Cloudflare WARP, built for networks that block it: an Android app
 (`app/`) and a Linux command-line tool (`desktop/`). One transport — MASQUE
-H2 — one public SOCKS5 port, no interface to click through.
+H2 — one public SOCKS5 port, no interface to click through, with region
+unlock: a second exit, outside Cloudflare, for the services that refuse
+where the tunnel lands.
 
 ## The Linux CLI
 
@@ -17,6 +19,15 @@ serves a SOCKS5 proxy while it runs:
 - **Public by default**: the proxy listens on `0.0.0.0:1819`, so other
   machines on the network — not only this one — can point at it. `--bind
   127.0.0.1` keeps it local; `--port` moves it.
+- **Region unlock is on by default**: once the tunnel carries, a Psiphon
+  relay comes up behind it (its own SOCKS port, dialled *through* the
+  tunnel) and the front port hands traffic to it, so the exit is one of
+  Psiphon's own servers abroad instead of Cloudflare's view of this line.
+  `--exit-country DE` picks the country; empty lets Psiphon pick. If
+  Psiphon lands somewhere services refuse, it moves itself to Germany. A
+  relay that is down holds traffic rather than letting it leave from the
+  refused exit — and a relay that will not come up never takes the tunnel
+  with it. `--no-unlock-region` stays on the tunnel's own exit.
 - **The port opens itself**: on start, ufw or firewalld gets an allow rule
   for the port when either is present and the rights allow it; otherwise the
   log prints the command to run by hand. `--no-firewall` skips this.
@@ -49,9 +60,13 @@ want them):
 ```bash
 sudo apt install golang-go cmake libclang-dev
 desktop/scripts/fetch-core.sh
+desktop/scripts/build-psiphon.sh amd64
 cd desktop && cargo build --release -p freeport-cli
 ```
 
+The core comes from Aether 2.5.0, fetched and patched by `fetch-core.sh`.
+`build-psiphon.sh` builds Psiphon's console client (Go 1.26+) into
+`desktop/engine/assets/`, where `build.rs` embeds it for region unlock.
 The binary lands in `desktop/target/release/freeport`. Releases are built by
 GitHub Actions when a `desktop-*` release is published.
 
@@ -61,9 +76,11 @@ The desktop app used to be a Tauri window with Auto, MASQUE, MASQUE H3,
 WireGuard, Warp in Warp, V2Ray, Psiphon and Tor transports, TUN mode, system
 proxy, per-app routing and Wi-Fi sharing. 1.5.0 keeps only MASQUE H2 and the
 SOCKS front: the GUI, the other transports, TUN, the system-proxy bridges and
-the embedded Psiphon, Arti, Snowflake, sing-box and Xray helpers are gone
-from the code and the binary. With Cloudflare unreachable on MASQUE H2 there
-is no fallback transport — the CLI keeps retrying.
+the embedded Arti, Snowflake, sing-box and Xray helpers are gone from the
+code and the binary. With Cloudflare unreachable on MASQUE H2 there is no
+fallback transport — the CLI keeps retrying. 1.6.0 brings the embedded
+Psiphon back for one job: region unlock behind the MASQUE H2 tunnel, the
+same option Desktop 1.4.0 and Android 3.4.0 ship.
 
 ## The Android app
 

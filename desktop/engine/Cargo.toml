@@ -1,6 +1,6 @@
 [package]
 name = "freeport-engine"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "Freeport's engine: WARP over MASQUE H2 and a public SOCKS5 proxy"
 license = "GPL-3.0-only"

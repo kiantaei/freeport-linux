@@ -29,6 +29,16 @@ pub struct Settings {
     /// Let measured speeds choose the obfuscation profile.
     #[serde(default = "yes")]
     pub auto_tune: bool,
+    /// Region unlock: a second exit, outside Cloudflare, behind the tunnel.
+    #[serde(default = "yes")]
+    pub region_unlock: bool,
+    /// Two-letter country for the region-unlock exit; empty lets Psiphon pick.
+    pub exit_country: String,
+    /// Whether the core may reach the exit country by itself (see
+    /// engine::native_exit). Not saved: a session turns it off once that
+    /// failed, and Psiphon carries the exit instead.
+    #[serde(skip, default = "yes")]
+    pub native_exit: bool,
     /// MASQUE packet size the tuner is trying; 0 keeps the core's own. Not saved.
     #[serde(skip)]
     pub masque_mtu: u16,
@@ -42,7 +52,7 @@ fn yes() -> bool {
 }
 
 /// Bump with each upgrade in [`Settings::upgrade`].
-const REVISION: u32 = 2;
+const REVISION: u32 = 3;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -57,6 +67,9 @@ impl Default for Settings {
             fragment: false,
             pinned_peer: String::new(),
             auto_tune: true,
+            region_unlock: true,
+            exit_country: String::new(),
+            native_exit: true,
             masque_mtu: 0,
             revision: REVISION,
         }

@@ -23,3 +23,7 @@ keystore.properties
 # Renamed release apks
 dist/
 node_modules/
+
+# The Psiphon console client is a build product; desktop/scripts/build-psiphon.sh
+# makes it. CI builds it fresh for every release.
+desktop/engine/assets/psiphon-*

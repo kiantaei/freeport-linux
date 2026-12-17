@@ -221,6 +221,17 @@ impl IpVersion {
     }
 }
 
+/// Countries services like Claude and ChatGPT refuse an exit from, so region
+/// unlock has to move off them when Psiphon lands in one.
+pub const REFUSED_COUNTRIES: [&str; 11] = ["IR", "CN", "HK", "MO", "RU", "BY", "KP", "SY", "CU", "VE", "AF"];
+
+/// The exit country Psiphon is moved to when it lands in a refused one.
+pub const FALLBACK_EXIT: &str = "DE";
+
+pub fn is_refused(country: &str) -> bool {
+    REFUSED_COUNTRIES.contains(&country)
+}
+
 pub fn flag(country: &str) -> String {
     let letters: Vec<char> = country.chars().filter(|c| c.is_ascii_alphabetic()).collect();
     if letters.len() != 2 {
@@ -256,5 +267,11 @@ mod tests {
     fn flags_are_regional_indicators() {
         assert_eq!(flag("de"), "🇩🇪");
         assert_eq!(flag(""), "");
+    }
+
+    #[test]
+    fn iran_is_refused_and_germany_is_not() {
+        assert!(is_refused("IR"));
+        assert!(!is_refused("DE"));
     }
 }

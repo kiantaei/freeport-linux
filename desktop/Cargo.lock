@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "freeport-cli"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "freeport-engine"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2485,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "warp"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

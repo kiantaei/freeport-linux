@@ -12,6 +12,8 @@ use tokio::task::JoinHandle;
 use crate::model::Protocol;
 use crate::settings::{self, Settings};
 
+use super::native_exit;
+
 /// A tunnel the core is running. Dropping it stops the tunnel, which is what
 /// makes aborting a session safe at any await point.
 pub struct CoreJob {
@@ -58,6 +60,7 @@ impl Core {
         set("WARP_MASQUE_HTTP2", if protocol.is_tcp() { "1" } else { "0" });
         set("WARP_MASQUE_H2_FRAGMENT", if fragment { "1" } else { "0" });
         set("WARP_QUICK_RECONNECT", "0");
+        set("WARP_HANDSHAKE_VIA", &self.handoff(settings));
         // Iranian lines regularly see 2-5s round trips to the edges; the
         // core's own 30s/10s deadlines give up on tunnels that would come up.
         set("WARP_MASQUE_STARTUP_SECS", "60");
@@ -66,6 +69,15 @@ impl Core {
         set("WARP_WG_KEEPALIVE", &settings.keepalive_secs.to_string());
         // Always set: the variable outlives the session, and an empty one keeps the core's default.
         set("WARP_MASQUE_MTU", &if settings.masque_mtu > 0 { settings.masque_mtu.to_string() } else { String::new() });
+    }
+
+    /// The country a MASQUE handshake is made from (see `native_exit`), with
+    /// an empty string keeping the core's own — always empty for the CLI's
+    /// MASQUE H2, whose handshakes are made from this line.
+    fn handoff(&self, settings: &Settings) -> String {
+        let Some(country) = native_exit::handoff(settings) else { return String::new() };
+        log::info!(target: "freeport", "[*] the {} handshake is made from {country}", settings.protocol.name());
+        country.to_string()
     }
 
     pub async fn identity(&self, protocol: Protocol) -> Result<Arc<Identity>> {

@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use super::board::{self, SharedEdge, SLOW_KBPS};
 use super::core::CoreJob;
 use super::health::Watch;
-use super::{tuner, upgrade, Engine, Outcome, Phase, Status};
+use super::{native_exit, tuner, upgrade, Engine, Outcome, Phase, Status};
 use crate::model::Protocol;
 use crate::net::{exit, ports};
 use crate::settings::Settings;
@@ -22,6 +22,10 @@ use crate::settings::Settings;
 /// The core's own SOCKS port is searched for from here, out of the way of
 /// the front port apps are pointed at.
 const INNER_BASE: u16 = 41_819;
+
+/// The region-unlock relay's ports are searched for from here, above the
+/// tunnel's own range so the two never meet.
+const RELAY_BASE: u16 = 42_819;
 
 const TUNNEL_STARTUP: Duration = Duration::from_secs(75);
 /// A good edge on a slow line still takes a few seconds of TCP and TLS.
@@ -32,6 +36,8 @@ const LATENCY_EVERY: Duration = Duration::from_secs(15);
 const LATENCY_KEPT: usize = 60;
 const MAX_KNOWN_TRIES: usize = 2;
 const SHARED_FETCH: Duration = Duration::from_secs(4);
+/// Psiphon needs to find a server abroad, which can take a while.
+const RELAY_STARTUP: Duration = Duration::from_secs(75);
 
 /// Enough to see whether an edge carries video, cheap enough for every connection.
 const JUDGE_BYTES: usize = 2_000_000;
@@ -241,18 +247,31 @@ impl Engine {
             }
             self.cache.remember(settings.protocol, settings.ip_version, endpoint);
         }
-        self.front.point_at(inner);
+        // A Psiphon that does not come up says nothing about the tunnel under
+        // it, which just carried the judge's download: dropping it sent the
+        // reconnect round again, burning good edges, while Psiphon failed the
+        // same way each time. The tunnel stays; only the exit is Cloudflare's.
+        let relayed = match self.start_relay(settings, inner).await {
+            Ok(relayed) => relayed,
+            Err(reason) => {
+                log::warn!(target: "freeport", "[-] {reason}; staying connected without region unlock");
+                None
+            }
+        };
+        let carry = relayed.unwrap_or(inner);
+        self.front.point_at(carry);
         let since = Instant::now();
         self.update(|status| {
             status.phase = Phase::Connected;
             status.since = Some(since);
+            status.relayed = relayed.is_some();
             status.endpoint = endpoint;
         });
         let via = endpoint.map(|e| format!(" via {}", e.socket())).unwrap_or_default();
         log::info!(target: "freeport", "[+] connected{via}");
         log::info!(target: "freeport", "[*] SOCKS5 listening on {}", self.front.port());
 
-        let _checks = Helper(tokio::spawn(self.clone().watch_exit(inner)));
+        let _checks = Helper(tokio::spawn(self.clone().watch_exit(settings.clone(), inner, relayed)));
         let _scout = (endpoint.is_some() && !pinned)
             .then(|| Helper(tokio::spawn(self.clone().scout(settings.clone(), endpoint.unwrap(), inner))));
         let kbps = self.judged_kbps.load(Ordering::SeqCst);
@@ -264,7 +283,7 @@ impl Engine {
             _ => None,
         };
 
-        let mut watch = Watch::new(inner);
+        let mut watch = Watch::new(inner, relayed);
         let reason = loop {
             tokio::time::sleep(POLL).await;
             if job.is_finished() {
@@ -288,6 +307,9 @@ impl Engine {
             log::warn!(target: "freeport", "[-] {} dropped {}s in", settings.protocol.name(), held.as_secs());
         }
         self.front.point_at(0);
+        if relayed.is_some() {
+            self.relay.stop().await;
+        }
         // A swap onto a faster edge goes straight to the next attempt.
         Outcome { reason, held, connected: true, rotate: upgrading }
     }
@@ -353,14 +375,52 @@ impl Engine {
         None
     }
 
-    /// Looks up the exit, asks Claude whether it would serve, then keeps
-    /// measuring latency.
-    async fn watch_exit(self: Arc<Self>, inner: u16) {
-        let trace = exit::trace(inner).await.ok();
-        if let Some(found) = &trace {
-            log::info!(target: "freeport", "[*] exit {} {} · colo {}", crate::model::flag(&found.country), found.country, found.colo);
+    /// Starts Psiphon behind the tunnel when region unlock is on, and returns
+    /// the port it serves on, or why it did not come up.
+    async fn start_relay(&self, settings: &Settings, inner: u16) -> Result<Option<u16>, String> {
+        if !settings.region_unlock {
+            return Ok(None);
         }
-        let claude = exit::claude(inner).await.ok();
+        if native_exit::covers(settings) {
+            log::info!(target: "freeport", "[*] the tunnel itself exits in {}; no relay behind it", settings.exit_country);
+            return Ok(None);
+        }
+        self.set_phase(Phase::Unlocking, None);
+        let port = ports::free_from(RELAY_BASE).ok_or("no free local port for region unlock")?;
+        match self.relay.start(inner, port, &settings.exit_country, RELAY_STARTUP).await {
+            Ok(()) => Ok(Some(port)),
+            Err(e) => {
+                self.relay.stop().await;
+                Err(format!("region unlock did not come up: {e:#}"))
+            }
+        }
+    }
+
+    /// Looks up the exit, moves Psiphon off a refused country, asks Claude
+    /// whether it would serve, then keeps measuring latency.
+    async fn watch_exit(self: Arc<Self>, settings: Settings, inner: u16, relayed: Option<u16>) {
+        let carry = relayed.unwrap_or(inner);
+        let mut trace = exit::trace(carry).await.ok();
+
+        let refused = trace.as_ref().is_some_and(|t| crate::model::is_refused(&t.country));
+        if let (true, Some(port)) = (refused, relayed) {
+            if settings.exit_country.is_empty() {
+                let country = trace.as_ref().map(|t| t.country.clone()).unwrap_or_default();
+                log::warn!(target: "freeport", "[-] psiphon exits in {country}, which services refuse; moving to {}", crate::model::FALLBACK_EXIT);
+                self.set_phase(Phase::Unlocking, None);
+                match self.relay.start(inner, port, crate::model::FALLBACK_EXIT, RELAY_STARTUP).await {
+                    Ok(()) => trace = exit::trace(carry).await.ok(),
+                    Err(e) => log::warn!(target: "freeport", "[-] could not move the exit: {e:#}"),
+                }
+                self.set_phase(Phase::Connected, None);
+            }
+        }
+
+        if let Some(found) = &trace {
+            let note = if relayed.is_some() { " (region unlock)" } else { "" };
+            log::info!(target: "freeport", "[*] exit {} {} · colo {}{note}", crate::model::flag(&found.country), found.country, found.colo);
+        }
+        let claude = exit::claude(carry).await.ok();
         match claude {
             Some(exit::ClaudeReach::Open) => log::info!(target: "freeport", "[+] Claude answers from this exit"),
             Some(exit::ClaudeReach::Refused) => log::warn!(target: "freeport", "[-] Claude refuses this exit's region"),
@@ -372,7 +432,7 @@ impl Engine {
         });
 
         loop {
-            if let Ok(ms) = exit::latency(inner).await {
+            if let Ok(ms) = exit::latency(carry).await {
                 self.update(|status| {
                     status.latency.push(ms);
                     let excess = status.latency.len().saturating_sub(LATENCY_KEPT);

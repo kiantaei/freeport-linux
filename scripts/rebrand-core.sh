@@ -12,11 +12,11 @@ set -euo pipefail
 CRATE="${1:?give the path to the core crate (the folder with Cargo.toml)}"
 cd "$CRATE"
 
-for file in src/*.rs; do
-  case "$file" in *aether*) git mv -f "$file" "${file//aether/warp}" 2>/dev/null || mv "$file" "${file//aether/warp}" ;; esac
+for file in $(find src -name '*.rs'); do
+  case "$file" in *aether*) git mv -f "$file" "${file//aether/warp}" 2>/dev/null || mv "$file" "${file//aether/warp}" 2>/dev/null || true ;; esac
 done
 
-perl -pi -e 's/AETHER/WARP/g; s/Aether/Warp/g; s/aether/warp/g' src/*.rs
+perl -pi -e 's/AETHER/WARP/g; s/Aether/Warp/g; s/aether/warp/g' $(find src -name '*.rs')
 # Only the crate's own names: the repository line still points upstream.
 perl -pi -e 's/^name = "aether"$/name = "warp"/' Cargo.toml
 perl -pi -e 's/^name = "aether"$/name = "warp"/' Cargo.lock

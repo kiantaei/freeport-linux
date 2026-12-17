@@ -1,9 +1,12 @@
 //! Freeport's command line: one command connects through Cloudflare WARP
-//! over MASQUE H2 and serves a public SOCKS5 proxy, IPv4 only, on port 1819.
+//! over MASQUE H2 and serves a public SOCKS5 proxy, IPv4 only, on port 1819,
+//! with region unlock: a second exit, outside Cloudflare, for the services
+//! that refuse where the tunnel lands.
 //!
 //!     ./freeport              connect and serve
 //!     ./freeport --port 2000  the same, on another port
 //!     ./freeport --no-firewall leave the firewall alone
+//!     ./freeport --exit-country DE   unlock with a German exit
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -20,7 +23,7 @@ const BANNER: &str = r#"
     | |    | | (_) \ V  V /| |  __/
     |_|    |_|\___/ \_/\_/ |_|  \___|
 
-    WARP over MASQUE H2 · public SOCKS5 · IPv4"#;
+    WARP over MASQUE H2 · region unlock · public SOCKS5 · IPv4"#;
 
 fn main() {
     let args = match Args::parse(std::env::args().skip(1)) {
@@ -41,6 +44,8 @@ struct Args {
     host: IpAddr,
     port: u16,
     firewall: bool,
+    unlock_region: Option<bool>,
+    exit_country: Option<String>,
     quiet: bool,
     version: bool,
     help: bool,
@@ -48,27 +53,37 @@ struct Args {
 
 impl Args {
     const HELP: &'static str = "\
-Freeport 1.5.0 — WARP over MASQUE H2 behind one public SOCKS5 proxy.
+Freeport 1.6.0 — WARP over MASQUE H2 behind one public SOCKS5 proxy,
+with region unlock: a second exit, outside Cloudflare, so services that
+refuse where the tunnel lands answer from the country you choose.
 
 USAGE:
     freeport [OPTIONS]
 
 OPTIONS:
-    --port <N>       The SOCKS5 port to serve on (default 1819)
-    --bind <ADDR>    The IPv4 address to listen on (default 0.0.0.0, everyone)
-    --no-firewall    Do not try to open the port in the firewall
-    --quiet          Only warnings and errors on the log
-    --version        Print the version
-    --help           This text
+    --port <N>            The SOCKS5 port to serve on (default 1819)
+    --bind <ADDR>         The IPv4 address to listen on (default 0.0.0.0, everyone)
+    --exit-country <CODE> Two letters for the unlock exit, like DE or NL;
+                          empty lets the relay pick (default)
+    --no-unlock-region    Stay on the tunnel's own exit
+    --unlock-region       Unlock again after a --no-unlock-region save
+    --no-firewall         Do not try to open the port in the firewall
+    --quiet               Only warnings and errors on the log
+    --version             Print the version
+    --help                This text
 
 While Freeport runs, any SOCKS5 client can ride the tunnel through this
-machine's address on the port — from this computer and from the network.";
+machine's address on the port — from this computer and from the network.
+Region unlock runs behind the tunnel on its own port and moves to another
+country when the first one lands somewhere services refuse.";
 
     fn parse(raw: impl Iterator<Item = String>) -> Result<Args> {
         let mut args = Args {
             host: IpAddr::from(Ipv4Addr::UNSPECIFIED),
             port: 1819,
             firewall: true,
+            unlock_region: None,
+            exit_country: None,
             quiet: false,
             version: false,
             help: false,
@@ -86,6 +101,12 @@ machine's address on the port — from this computer and from the network.";
                     anyhow::ensure!(ip.is_ipv4(), "--bind takes an IPv4 address, {ip} is not one");
                     args.host = ip;
                 }
+                "--exit-country" | "--exit" => {
+                    let value = words.next().context("--exit-country needs two letters, like DE")?;
+                    args.exit_country = Some(country_code(&value, "--exit-country")?);
+                }
+                "--no-unlock-region" => args.unlock_region = Some(false),
+                "--unlock-region" => args.unlock_region = Some(true),
                 "--no-firewall" => args.firewall = false,
                 "--quiet" => args.quiet = true,
                 "--version" => args.version = true,
@@ -97,13 +118,23 @@ machine's address on the port — from this computer and from the network.";
     }
 }
 
+/// A country name on the wire: two letters, upper case.
+fn country_code(raw: &str, flag: &str) -> Result<String> {
+    let code = raw.trim().to_uppercase();
+    anyhow::ensure!(
+        code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()),
+        "{flag}: {raw:?} is not a two-letter country code"
+    );
+    Ok(code)
+}
+
 async fn run(args: Args) -> i32 {
     if args.help {
         println!("{}", Args::HELP);
         return 0;
     }
     if args.version {
-        println!("freeport 1.5.0");
+        println!("freeport 1.6.0");
         return 0;
     }
 
@@ -127,6 +158,12 @@ async fn run(args: Args) -> i32 {
 
     let mut settings = Settings::load();
     settings.socks_port = args.port;
+    if let Some(unlock) = args.unlock_region {
+        settings.region_unlock = unlock;
+    }
+    if let Some(country) = &args.exit_country {
+        settings.exit_country = country.clone();
+    }
     engine.connect(settings).await;
 
     wait_for_stop().await;
@@ -170,11 +207,13 @@ async fn print_status(mut status: tokio::sync::watch::Receiver<freeport_engine::
             }
             Phase::Connected => {
                 if let Some(exit) = &now.exit {
-                    log::info!(target: "freeport", "[+] connected — exit {} {}", exit.country, exit.colo);
+                    let note = if now.relayed { " (region unlock)" } else { "" };
+                    log::info!(target: "freeport", "[+] connected — exit {} {}{note}", exit.country, exit.colo);
                 } else {
                     log::info!(target: "freeport", "[+] connected");
                 }
             }
+            Phase::Unlocking => log::info!(target: "freeport", "[*] bringing region unlock up"),
             Phase::Reconnecting { attempt, reason } => {
                 log::warn!(target: "freeport", "[-] {reason} (reconnect {attempt})")
             }

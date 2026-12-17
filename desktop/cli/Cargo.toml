@@ -1,6 +1,6 @@
 [package]
 name = "freeport-cli"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "Freeport's CLI: WARP over MASQUE H2 behind one public SOCKS5 port"
 license = "GPL-3.0-only"

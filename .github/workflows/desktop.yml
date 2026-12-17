@@ -27,9 +27,10 @@ jobs:
 
       # BoringSSL's build wants Go for its generators and CMake for itself;
       # bindgen wants libclang. CMake is already on the runner image.
+      # Go 1.26: the psiphon console client's go.mod asks for it.
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22.x"
+          go-version: "1.26.x"
           cache: false
 
       - uses: dtolnay/rust-toolchain@stable
@@ -38,6 +39,11 @@ jobs:
 
       - name: Core sources
         run: desktop/scripts/fetch-core.sh
+
+      # Region unlock: Psiphon's console client is built once here and
+      # embedded into the binary.
+      - name: Psiphon client
+        run: desktop/scripts/build-psiphon.sh amd64
 
       - name: Tests
         working-directory: desktop

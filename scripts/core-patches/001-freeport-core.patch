@@ -1,0 +1,1086 @@
+diff -ruN a/warp/Cargo.toml warp-src/warp/Cargo.toml
+--- a/warp/Cargo.toml	2026-12-17 16:36:54.160631230 +0000
++++ warp-src/warp/Cargo.toml	2026-12-17 16:37:20.218801488 +0000
+@@ -36,7 +36,7 @@
+ thiserror = "2"
+ anyhow = "1"
+ futures = "0.3"
+-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
++smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-tcp-cubic", "socket-tcp-reno"] }
+ boringtun = "0.7"
+ x25519-dalek = "2.0.1"
+ blake2 = "0.10"
+diff -ruN a/warp/src/api.rs warp-src/warp/src/api.rs
+--- a/warp/src/api.rs	2026-12-17 16:36:54.145631130 +0000
++++ warp-src/warp/src/api.rs	2026-12-17 16:41:58.441590968 +0000
+@@ -399,6 +399,22 @@
+ }
+ 
+ pub async fn scan(identity: &Identity, request: &ScanRequest, cancel: &Cancel) -> Result<Endpoint> {
++    scan_ranked(identity, request, cancel, 1)
++        .await?
++        .into_iter()
++        .next()
++        .ok_or(WarpError::NoCleanEndpoint)
++}
++
++/// A scan that hands back up to `keep` edges that answered, on separate addresses and best
++/// first, rather than only the winner: the rest are edges a caller can try or measure later
++/// without scanning again. `request.excluded` is left out of the scan on either transport.
++pub async fn scan_ranked(
++    identity: &Identity,
++    request: &ScanRequest,
++    cancel: &Cancel,
++    keep: usize,
++) -> Result<Vec<Endpoint>> {
+     match request.transport {
+         Transport::Masque => {
+             let probe = prober::MasqueProbe {
+@@ -415,17 +431,22 @@
+             };
+             let mode = prober::ScanMode::parse(&request.mode);
+             let avoid: HashSet<IpAddr> = request.excluded.iter().map(|peer| peer.ip()).collect();
+-            let best = guard(
++            let found = guard(
+                 cancel,
+-                prober::hunt_best_gateway_avoiding(&probe, mode, &avoid),
++                prober::hunt_gateways_ranked(&probe, mode, &avoid, &request.excluded, keep),
+             )
+             .await?;
+-            probe.guises[best.guise].adopt();
+-            Ok(Endpoint {
+-                ip: best.ip,
+-                port: best.port,
+-                rtt_ms: best.rtt.as_millis() as u64,
+-            })
++            if let Some(best) = found.first() {
++                probe.guises[best.guise].adopt();
++            }
++            Ok(found
++                .into_iter()
++                .map(|pr| Endpoint {
++                    ip: pr.ip,
++                    port: pr.port,
++                    rtt_ms: pr.rtt.as_millis() as u64,
++                })
++                .collect())
+         }
+         Transport::WireGuard => {
+             let probe = wg_prober::WgProbe {
+@@ -439,16 +460,28 @@
+                 excluded: request.excluded.clone(),
+             };
+             let mode = wg_prober::WgScanMode::parse(&request.mode);
+-            let best = guard(cancel, wg_prober::hunt_best_wg_endpoint(&probe, mode)).await?;
+-            Ok(Endpoint {
+-                ip: best.ip,
+-                port: best.port,
+-                rtt_ms: best.rtt.as_millis() as u64,
+-            })
++            let found = guard(cancel, wg_prober::hunt_wg_endpoints_ranked(&probe, mode, keep)).await?;
++            Ok(found
++                .into_iter()
++                .map(|pr| Endpoint {
++                    ip: pr.ip,
++                    port: pr.port,
++                    rtt_ms: pr.rtt.as_millis() as u64,
++                })
++                .collect())
+         }
+     }
+ }
+ 
++/// Where the app hands its TUN descriptor to a WireGuard tunnel once the
++/// tunnel is measured, for packet mode (see `packet`).
++pub type TunSlot = tokio::sync::watch::Sender<Option<i32>>;
++pub type TunWaiter = tokio::sync::watch::Receiver<Option<i32>>;
++
++pub fn tun_slot() -> (TunSlot, TunWaiter) {
++    tokio::sync::watch::channel(None)
++}
++
+ #[derive(Debug, Clone)]
+ pub struct TunnelSpec {
+     pub transport: Transport,
+@@ -461,6 +494,8 @@
+     pub warpnoize: warpnoize::WarpNoizeConfig,
+     pub keepalive: u16,
+     pub verify_timeout: Duration,
++    /// Packet mode for WireGuard: the app's TUN descriptor arrives here.
++    pub tun: Option<TunWaiter>,
+ }
+ 
+ impl TunnelSpec {
+@@ -474,6 +509,7 @@
+             warpnoize: warpnoize::from_profile("balanced"),
+             keepalive: 5,
+             verify_timeout: Duration::from_secs(10),
++            tun: None,
+         }
+     }
+ 
+diff -ruN a/warp/src/ffi.rs warp-src/warp/src/ffi.rs
+--- a/warp/src/ffi.rs	2026-12-17 16:36:54.158631217 +0000
++++ warp-src/warp/src/ffi.rs	2026-12-17 16:37:20.219801495 +0000
+@@ -49,6 +49,12 @@
+     JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+ }
+ 
++/// Packet-mode tunnels waiting for, or holding, the app's TUN descriptor.
++fn tun_slots() -> &'static Mutex<HashMap<u64, api::TunSlot>> {
++    static SLOTS: OnceLock<Mutex<HashMap<u64, api::TunSlot>>> = OnceLock::new();
++    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
++}
++
+ fn identities() -> &'static Mutex<HashMap<u64, Arc<Identity>>> {
+     static IDENTITIES: OnceLock<Mutex<HashMap<u64, Arc<Identity>>>> = OnceLock::new();
+     IDENTITIES.get_or_init(|| Mutex::new(HashMap::new()))
+@@ -244,6 +250,10 @@
+ 
+ #[derive(serde::Deserialize)]
+ struct TunnelPayload {
++    /// WireGuard only: wait for a TUN descriptor (`warp_tunnel_attach_tun`)
++    /// and carry the device's packets directly.
++    #[serde(default)]
++    packet: Option<bool>,
+     peer: String,
+     #[serde(default)]
+     transport: Option<String>,
+@@ -317,6 +327,7 @@
+ #[no_mangle]
+ pub extern "C" fn warp_job_free(id: u64) -> *mut c_char {
+     respond(|| {
++        tun_slots().lock().remove(&id);
+         let removed = jobs().lock().remove(&id);
+         match removed {
+             Some(job) => {
+@@ -384,6 +395,9 @@
+     })
+ }
+ 
++/// How many edges a scan hands back: the winner and up to this many less one runners-up.
++const SCAN_KEEP: usize = 9;
++
+ #[no_mangle]
+ pub unsafe extern "C" fn warp_scan_start(identity: u64, payload: *const c_char) -> *mut c_char {
+     respond(|| {
+@@ -419,10 +433,15 @@
+         spawn_job(move |cancel| async move {
+             let mut request = request;
+             request.ech_config_list = job_ech(want_ech, request.transport).await?;
+-            let endpoint = api::scan(&identity, &request, &cancel)
++            let mut found = api::scan_ranked(&identity, &request, &cancel, SCAN_KEEP)
+                 .await
+                 .map_err(describe)?;
+-            Ok(json!({"endpoint": endpoint}))
++            if found.is_empty() {
++                return Err(describe(crate::error::WarpError::NoCleanEndpoint));
++            }
++            let endpoint = found.remove(0);
++            // `also` is the runners-up, best first; callers that only read `endpoint` are unchanged.
++            Ok(json!({"endpoint": endpoint, "also": found}))
+         })
+     })
+ }
+@@ -472,10 +491,15 @@
+         let payload: TunnelPayload = unsafe { read_json(payload) }?;
+         let identity = identity_of(identity)?;
+         let peer = socket_of(&payload.peer, "the peer address")?;
+-        let spec = tunnel_spec_of(&payload)?;
++        let mut spec = tunnel_spec_of(&payload)?;
+         let want_ech = payload.ech.unwrap_or(false);
++        let slot = (payload.packet.unwrap_or(false) && spec.transport == api::Transport::WireGuard).then(|| {
++            let (slot, waiter) = api::tun_slot();
++            spec.tun = Some(waiter);
++            slot
++        });
+ 
+-        spawn_job(move |cancel| async move {
++        let reply = spawn_job(move |cancel| async move {
+             let mut spec = spec;
+             spec.ech = job_ech(want_ech, spec.transport).await?;
+ 
+@@ -484,7 +508,25 @@
+                 Err(crate::error::WarpError::Cancelled) => Ok(json!({"state": "stopped"})),
+                 Err(e) => Err(describe(e)),
+             }
+-        })
++        });
++        if let (Ok(value), Some(slot)) = (&reply, slot) {
++            if let Some(job) = value.get("job").and_then(Value::as_u64) {
++                tun_slots().lock().insert(job, slot);
++            }
++        }
++        reply
++    })
++}
++
++/// Hands a packet-mode tunnel the app's TUN descriptor; the core owns it
++/// from here and closes it when the tunnel ends.
++#[no_mangle]
++pub extern "C" fn warp_tunnel_attach_tun(job: u64, fd: i32) -> *mut c_char {
++    respond(|| {
++        let slots = tun_slots().lock();
++        let slot = slots.get(&job).ok_or_else(|| "that job is not a packet-mode tunnel".to_string())?;
++        slot.send(Some(fd)).map_err(|_| "the tunnel has already ended".to_string())?;
++        Ok(json!({"attached": job}))
+     })
+ }
+ 
+diff -ruN a/warp/src/lib.rs warp-src/warp/src/lib.rs
+--- a/warp/src/lib.rs	2026-12-17 16:36:54.142631110 +0000
++++ warp-src/warp/src/lib.rs	2026-12-17 16:37:20.219801495 +0000
+@@ -20,6 +20,8 @@
+ mod modes;
+ pub mod nat64;
+ pub mod netstack;
++#[cfg(unix)]
++pub mod packet;
+ pub mod noize;
+ pub mod opener;
+ pub mod prober;
+diff -ruN a/warp/src/netstack.rs warp-src/warp/src/netstack.rs
+--- a/warp/src/netstack.rs	2026-12-17 16:36:54.146631136 +0000
++++ warp-src/warp/src/netstack.rs	2026-12-17 16:37:20.219801495 +0000
+@@ -81,6 +81,22 @@
+     std::time::Duration::from_secs(secs)
+ }
+ 
++/// How the netstack paces what it sends, from `WARP_TCP_CC` (`none`, `reno` or `cubic`).
++///
++/// `none` is the default. Measured over WireGuard on an Iranian line (round trip about 400 ms),
++/// smoltcp's cubic cut uploads from about 1.1 MB/s to about 250 KB/s and did nothing for downloads,
++/// whose pace the far end sets. The other choices stay for trying on other lines.
++fn tcp_congestion_control() -> tcp::CongestionControl {
++    static CHOICE: std::sync::OnceLock<tcp::CongestionControl> = std::sync::OnceLock::new();
++    *CHOICE.get_or_init(|| {
++        match std::env::var("WARP_TCP_CC").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
++            "reno" => tcp::CongestionControl::Reno,
++            "cubic" => tcp::CongestionControl::Cubic,
++            _ => tcp::CongestionControl::None,
++        }
++    })
++}
++
+ fn smol_duration(duration: std::time::Duration) -> smoltcp::time::Duration {
+     smoltcp::time::Duration::from_millis(duration.as_millis().min(u64::MAX as u128) as u64)
+ }
+@@ -672,6 +688,7 @@
+             let tx_buf = tcp::SocketBuffer::new(vec![0u8; tcp_tx_buf()]);
+             let mut socket = tcp::Socket::new(rx_buf, tx_buf);
+             socket.set_nagle_enabled(false);
++            socket.set_congestion_control(tcp_congestion_control());
+             let keepalive = s.tcp_limits.keepalive;
+             socket.set_keep_alive(Some(smol_duration(keepalive)));
+             socket.set_timeout(Some(smol_duration(keepalive.saturating_mul(3))));
+diff -ruN a/warp/src/packet.rs warp-src/warp/src/packet.rs
+--- a/warp/src/packet.rs	1970-01-01 00:00:00.000000000 +0000
++++ warp-src/warp/src/packet.rs	2026-12-17 16:37:20.219801495 +0000
+@@ -0,0 +1,234 @@
++//! Packet mode: the device's own IP packets go straight into WireGuard.
++//!
++//! Without it every app connection is ended twice on the phone — once by
++//! tun2socks, once by the userspace stack in front of WireGuard — and both
++//! recover from loss far worse than the phone's own TCP. With it the phone's
++//! kernel TCP runs end to end to the far server, the way the WireGuard and
++//! AmneziaWG apps carry traffic.
++//!
++//! The userspace stack stays up beside it for the app's own connections
++//! (health checks, speed tests, the SOCKS port). Replies are told apart by
++//! the connections that stack opened; everything else goes to the device.
++
++use std::collections::HashMap;
++use std::io;
++use std::net::IpAddr;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use parking_lot::Mutex;
++use tokio::io::unix::AsyncFd;
++use tokio::sync::{mpsc, watch};
++
++use crate::error::{Result, WarpError};
++
++use crate::api::TunWaiter;
++
++/// TCP or UDP, our port, their address, their port.
++type Flow = (u8, u16, IpAddr, u16);
++
++const FLOW_IDLE: Duration = Duration::from_secs(10 * 60);
++const MAX_PACKET: usize = 65_535;
++const TCP: u8 = 6;
++const UDP: u8 = 17;
++
++/// The protocol and both ends of an IPv4 or IPv6 TCP/UDP packet.
++fn ends(pkt: &[u8]) -> Option<(u8, IpAddr, u16, IpAddr, u16)> {
++    let version = pkt.first()? >> 4;
++    let (proto, src, dst, offset) = match version {
++        4 if pkt.len() >= 20 => {
++            let ihl = usize::from(pkt[0] & 0x0f) * 4;
++            let src: [u8; 4] = pkt[12..16].try_into().ok()?;
++            let dst: [u8; 4] = pkt[16..20].try_into().ok()?;
++            (pkt[9], IpAddr::from(src), IpAddr::from(dst), ihl)
++        }
++        6 if pkt.len() >= 40 => {
++            let src: [u8; 16] = pkt[8..24].try_into().ok()?;
++            let dst: [u8; 16] = pkt[24..40].try_into().ok()?;
++            (pkt[6], IpAddr::from(src), IpAddr::from(dst), 40)
++        }
++        _ => return None,
++    };
++    if proto != TCP && proto != UDP {
++        return None;
++    }
++    let ports = pkt.get(offset..offset + 4)?;
++    let sport = u16::from_be_bytes([ports[0], ports[1]]);
++    let dport = u16::from_be_bytes([ports[2], ports[3]]);
++    Some((proto, src, sport, dst, dport))
++}
++
++/// The connections the userspace stack opened, so their replies reach it.
++#[derive(Default)]
++struct Flows(Mutex<HashMap<Flow, Instant>>);
++
++impl Flows {
++    fn opened(&self, pkt: &[u8]) {
++        let Some((proto, _, sport, dst, dport)) = ends(pkt) else { return };
++        let mut flows = self.0.lock();
++        if flows.len() > 4_096 {
++            flows.retain(|_, seen| seen.elapsed() < FLOW_IDLE);
++        }
++        flows.insert((proto, sport, dst, dport), Instant::now());
++    }
++
++    fn owns_reply(&self, pkt: &[u8]) -> bool {
++        let Some((proto, src, sport, _, dport)) = ends(pkt) else { return false };
++        match self.0.lock().get_mut(&(proto, dport, src, sport)) {
++            Some(seen) => {
++                *seen = Instant::now();
++                true
++            }
++            None => false,
++        }
++    }
++}
++
++struct Tun(AsyncFd<OwnedFd>);
++
++impl Tun {
++    fn adopt(fd: RawFd) -> io::Result<Tun> {
++        // Ours from here: the app passed a duplicate and keeps its own.
++        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
++        let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
++        if flags < 0 || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(Tun(AsyncFd::new(owned)?))
++    }
++
++    async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++        loop {
++            let mut ready = self.0.readable().await?;
++            let done = ready.try_io(|fd| {
++                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
++                if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
++            });
++            if let Ok(result) = done {
++                return result;
++            }
++        }
++    }
++
++    async fn write(&self, pkt: &[u8]) -> io::Result<()> {
++        loop {
++            let mut ready = self.0.writable().await?;
++            let done = ready.try_io(|fd| {
++                let n = unsafe { libc::write(fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
++                if n < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
++            });
++            if let Ok(result) = done {
++                return result;
++            }
++        }
++    }
++}
++
++/// Moves packets between WireGuard, the userspace stack and, once the app
++/// hands it over, the device. Runs until one side closes.
++pub async fn route(
++    mut from_wg: mpsc::Receiver<Vec<u8>>,
++    to_wg: mpsc::Sender<Vec<u8>>,
++    to_stack: mpsc::Sender<Vec<u8>>,
++    mut from_stack: mpsc::Receiver<Vec<u8>>,
++    mut waiter: TunWaiter,
++) -> Result<()> {
++    let flows = Arc::new(Flows::default());
++    let (tun_tx, tun_rx) = watch::channel::<Option<Arc<Tun>>>(None);
++
++    // The app's own connections, out through the tunnel.
++    let stack_flows = flows.clone();
++    let stack_wg = to_wg.clone();
++    let outbound = async move {
++        while let Some(pkt) = from_stack.recv().await {
++            stack_flows.opened(&pkt);
++            if stack_wg.send(pkt).await.is_err() {
++                break;
++            }
++        }
++    };
++
++    // Replies: the stack's to the stack, everything else to the device.
++    let inbound = async move {
++        while let Some(pkt) = from_wg.recv().await {
++            let device = tun_rx.borrow().clone();
++            match device {
++                Some(tun) if !flows.owns_reply(&pkt) => {
++                    if let Err(e) = tun.write(&pkt).await {
++                        log::debug!("[packet] device write failed: {e}");
++                    }
++                }
++                _ => {
++                    if to_stack.send(pkt).await.is_err() {
++                        break;
++                    }
++                }
++            }
++        }
++    };
++
++    // The device's packets, straight in, once the app has handed it over.
++    let device = async move {
++        let fd = loop {
++            if let Some(fd) = *waiter.borrow_and_update() {
++                break fd;
++            }
++            if waiter.changed().await.is_err() {
++                return Ok::<(), WarpError>(());
++            }
++        };
++        let tun = Arc::new(Tun::adopt(fd).map_err(|e| WarpError::Other(format!("the device tunnel: {e}")))?);
++        let _ = tun_tx.send(Some(tun.clone()));
++        log::info!("[+] packet mode: the device's traffic goes straight into wireguard");
++        let mut buf = vec![0u8; MAX_PACKET];
++        loop {
++            let n = tun.read(&mut buf).await.map_err(|e| WarpError::Other(format!("the device tunnel: {e}")))?;
++            if n == 0 {
++                return Ok(());
++            }
++            if to_wg.send(buf[..n].to_vec()).await.is_err() {
++                return Ok(());
++            }
++        }
++    };
++
++    tokio::select! {
++        _ = outbound => Ok(()),
++        _ = inbound => Ok(()),
++        result = device => result,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn udp4(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16) -> Vec<u8> {
++        let mut pkt = vec![0u8; 28];
++        pkt[0] = 0x45;
++        pkt[9] = UDP;
++        pkt[12..16].copy_from_slice(&src);
++        pkt[16..20].copy_from_slice(&dst);
++        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
++        pkt[22..24].copy_from_slice(&dport.to_be_bytes());
++        pkt
++    }
++
++    #[test]
++    fn replies_to_the_stacks_connections_go_back_to_it() {
++        let flows = Flows::default();
++        flows.opened(&udp4([172, 16, 0, 2], 40_000, [1, 1, 1, 1], 53));
++        assert!(flows.owns_reply(&udp4([1, 1, 1, 1], 53, [172, 16, 0, 2], 40_000)));
++        // Same server, another port: a device connection.
++        assert!(!flows.owns_reply(&udp4([1, 1, 1, 1], 53, [172, 16, 0, 2], 40_001)));
++    }
++
++    #[test]
++    fn short_or_foreign_packets_are_nobodys() {
++        assert!(ends(&[0x45, 0, 0]).is_none());
++        let mut icmp = udp4([1, 1, 1, 1], 0, [172, 16, 0, 2], 0);
++        icmp[9] = 1;
++        assert!(ends(&icmp).is_none());
++    }
++}
+diff -ruN a/warp/src/prober.rs warp-src/warp/src/prober.rs
+--- a/warp/src/prober.rs	2026-12-17 16:36:54.151631170 +0000
++++ warp-src/warp/src/prober.rs	2026-12-17 16:37:20.219801495 +0000
+@@ -479,19 +479,25 @@
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum ScanMode {
+     Turbo,
++    Swift,
+     Balanced,
+     Thorough,
+     Verified,
+     Ironclad,
++    /// Wide and quick at once: many probes over a large sample, returning a
++    /// few seconds after the first answer or once a handful are in hand.
++    Smart,
+ }
+ 
+ impl ScanMode {
+     pub fn parse(s: &str) -> ScanMode {
+         match s.trim().to_lowercase().as_str() {
+             "turbo" | "fast" => ScanMode::Turbo,
++            "swift" | "quick" => ScanMode::Swift,
+             "thorough" | "deep" | "pro" => ScanMode::Thorough,
+             "verified" | "proven" | "stealth" | "quiet" => ScanMode::Verified,
+             "ironclad" | "real" | "verify" | "guaranteed" => ScanMode::Ironclad,
++            "smart" | "auto" => ScanMode::Smart,
+             _ => ScanMode::Balanced,
+         }
+     }
+@@ -499,10 +505,12 @@
+     pub fn label(&self) -> &'static str {
+         match self {
+             ScanMode::Turbo => "turbo",
++            ScanMode::Swift => "swift",
+             ScanMode::Balanced => "balanced",
+             ScanMode::Thorough => "thorough",
+             ScanMode::Verified => "verified",
+             ScanMode::Ironclad => "ironclad",
++            ScanMode::Smart => "smart",
+         }
+     }
+ 
+@@ -518,6 +526,19 @@
+                 full_subnet: false,
+                 sample_per_cidr: 64,
+             },
++            // Waits a short moment after the first edge answers and keeps the
++            // fastest of everything that answered in that window: nearly the
++            // speed of turbo, without settling for whichever edge was first.
++            ScanMode::Swift => Strategy {
++                concurrency: 24,
++                per_probe_timeout: Duration::from_millis(6000),
++                overall_deadline: Duration::from_secs(60),
++                quiet_after_first: Duration::from_millis(2000),
++                target_successes: 1,
++                early_exit_first: false,
++                full_subnet: false,
++                sample_per_cidr: 140,
++            },
+             ScanMode::Balanced => Strategy {
+                 concurrency: 16,
+                 per_probe_timeout: Duration::from_millis(6000),
+@@ -558,6 +579,16 @@
+                 full_subnet: false,
+                 sample_per_cidr: 140,
+             },
++            ScanMode::Smart => Strategy {
++                concurrency: 32,
++                per_probe_timeout: Duration::from_millis(5000),
++                overall_deadline: Duration::from_secs(90),
++                quiet_after_first: Duration::from_millis(3000),
++                target_successes: 4,
++                early_exit_first: false,
++                full_subnet: false,
++                sample_per_cidr: 200,
++            },
+         }
+     }
+ }
+@@ -665,6 +696,23 @@
+     mode: ScanMode,
+     avoid: &HashSet<IpAddr>,
+ ) -> Result<ProbeResult> {
++    hunt_gateways_ranked(probe, mode, avoid, &HashSet::new(), 1)
++        .await?
++        .into_iter()
++        .next()
++        .ok_or(WarpError::NoCleanEndpoint)
++}
++
++/// The same scan as `hunt_best_gateway_avoiding`, also leaving out the exact `ip:port` gateways
++/// in `excluded`, handing back up to `keep` of the gateways that answered, best first: the winner
++/// and its runners-up on separate addresses.
++pub async fn hunt_gateways_ranked(
++    probe: &MasqueProbe,
++    mode: ScanMode,
++    avoid: &HashSet<IpAddr>,
++    excluded: &HashSet<SocketAddr>,
++    keep: usize,
++) -> Result<Vec<ProbeResult>> {
+     let mut st = mode.strategy();
+     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
+     let timeout = st.per_probe_timeout;
+@@ -685,7 +733,13 @@
+         st.target_successes = st.target_successes.min(MASQUE_H3_ENOUGH);
+         st.quiet_after_first = st.quiet_after_first.min(MASQUE_H3_LAST_LOOK);
+     }
+-    let candidates = leave_out(candidates, avoid);
++    let candidates: Vec<(IpAddr, u16)> = leave_out(candidates, avoid)
++        .into_iter()
++        .filter(|(ip, port)| !excluded.contains(&SocketAddr::new(*ip, *port)))
++        .collect();
++    if !excluded.is_empty() {
++        log::info!("[*] leaving {} known gateway(s) out of this scan", excluded.len());
++    }
+     if !avoid.is_empty() {
+         log::info!(
+             "[*] leaving {} gateway(s) out of this scan for now",
+@@ -724,7 +778,8 @@
+     ))
+     .buffer_unordered(st.concurrency);
+ 
+-    match select_best(stream, &st, &probe.guises).await {
++    let found = select_ranked(stream, &st, &probe.guises, keep).await;
++    match found.first() {
+         Some(pr) => {
+             log::info!(
+                 "[+] best gateway {}:{} rtt={:?}{}",
+@@ -733,19 +788,20 @@
+                 pr.rtt,
+                 other_guise(&probe.guises, &pr)
+             );
+-            Ok(pr)
++            Ok(found)
+         }
+         None => Err(WarpError::NoCleanEndpoint),
+     }
+ }
+ 
+-async fn select_best<S>(stream: S, st: &Strategy, guises: &[Guise]) -> Option<ProbeResult>
++async fn select_ranked<S>(stream: S, st: &Strategy, guises: &[Guise], keep: usize) -> Vec<ProbeResult>
+ where
+     S: futures::Stream<Item = Option<ProbeResult>>,
+ {
+     tokio::pin!(stream);
+     let deadline = Instant::now() + st.overall_deadline;
+     let mut best: Option<ProbeResult> = None;
++    let mut answered: Vec<ProbeResult> = Vec::new();
+     let mut found = 0usize;
+     let mut quiet_until: Option<Instant> = None;
+ 
+@@ -768,12 +824,13 @@
+                     Some(Some(pr)) => {
+                         log::info!("[+] candidate ok {}:{} rtt={:?}{}", pr.ip, pr.port, pr.rtt, other_guise(guises, &pr));
+                         if st.early_exit_first && pr.guise == 0 {
+-                            return Some(pr);
++                            return vec![pr];
+                         }
+                         best = Some(match best {
+                             Some(cur) if !better(&pr, &cur) => cur,
+                             _ => pr,
+                         });
++                        answered.push(pr);
+                         found += 1;
+ 
+                         if st.early_exit_first {
+@@ -799,7 +856,18 @@
+             }
+         }
+     }
+-    best
++    ranked_by_address(answered, keep)
++}
++
++/// Quickest first, one per address, at most `keep`.
++fn ranked_by_address(mut answered: Vec<ProbeResult>, keep: usize) -> Vec<ProbeResult> {
++    answered.sort_by_key(|pr| pr.rtt);
++    let mut seen = HashSet::new();
++    answered
++        .into_iter()
++        .filter(|pr| seen.insert(pr.ip))
++        .take(keep.max(1))
++        .collect()
+ }
+ 
+ fn log_scan_end(found: bool, quiet: bool) {
+diff -ruN a/warp/src/socks.rs warp-src/warp/src/socks.rs
+--- a/warp/src/socks.rs	2026-12-17 16:36:54.150631163 +0000
++++ warp-src/warp/src/socks.rs	2026-12-17 16:37:20.219801495 +0000
+@@ -129,6 +129,24 @@
+     }
+ }
+ 
++const QUIC_PORT: u16 = 443;
++
++/// Whether QUIC (UDP to 443) is dropped, from `WARP_BLOCK_QUIC=1`. Inside a tunnel QUIC
++/// stalls on every loss, and on an HTTP/2 carrier it rides TCP twice over; apps such as
++/// Instagram then wait on it rather than use TCP. Dropped, they fall back to TCP at once.
++fn quic_blocked() -> bool {
++    static BLOCKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *BLOCKED.get_or_init(|| {
++        let on = std::env::var("WARP_BLOCK_QUIC")
++            .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
++            .unwrap_or(false);
++        if on {
++            log::info!("[*] quic is dropped, so apps use tcp through the tunnel");
++        }
++        on
++    })
++}
++
+ static GATEWAY_HEALTHY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+ 
+ fn gateway_proxy() -> Option<SocketAddr> {
+@@ -1727,6 +1745,10 @@
+                 if let Some((dst, payload)) = parse_udp_request(&cbuf[..n]) {
+                     let dst_port = payload.0;
+ 
++                    if dst_port == QUIC_PORT && quic_blocked() {
++                        continue;
++                    }
++
+                     match routes().decide(host_of(&dst), dst_port) {
+                         Action::Block => {
+                             log::debug!("[route] block udp {dst}:{dst_port}");
+diff -ruN a/warp/src/warpnoize.rs warp-src/warp/src/warpnoize.rs
+--- a/warp/src/warpnoize.rs	2026-12-17 16:36:54.153631183 +0000
++++ warp-src/warp/src/warpnoize.rs	2026-12-17 16:37:20.220801502 +0000
+@@ -139,13 +139,74 @@
+         }
+     }
+ 
++    /// AmneziaWG's own client defaults: a few junk datagrams of 40-70
++    /// bytes straight before the handshake, no signature packets. The
++    /// shape that got through where plain WireGuard did not.
++    pub fn amnezia() -> Self {
++        Self {
++            jc: 4,
++            jc_before_hs: 4,
++            jmin: 40,
++            jmax: 70,
++            ..Self::off()
++        }
++    }
++
++    /// Applies AmneziaWG-style settings over this profile, one `Key = value`
++    /// per line or separated by `;`: Jc, Jmin, Jmax and I1-I5 as in an
++    /// AmneziaWG config. S1-S4 and H1-H4 are read but must stay at their
++    /// defaults (0 and 1-4): Cloudflare runs plain WireGuard and drops any
++    /// handshake with padding or other message types.
++    pub fn with_awg(mut self, spec: &str) -> Self {
++        for item in spec.split(|c| c == '\n' || c == ';') {
++            let Some((key, value)) = item.split_once('=') else { continue };
++            let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
++            let number = value.parse::<usize>().ok();
++            let signature = (!value.is_empty()).then(|| value.to_string());
++            match (key.as_str(), number) {
++                ("jc", Some(n)) => {
++                    self.jc = n;
++                    self.jc_before_hs = n;
++                    self.jc_after_i1 = 0;
++                }
++                ("jmin", Some(n)) => self.jmin = n,
++                ("jmax", Some(n)) => self.jmax = n,
++                ("i1", _) => self.i1 = signature,
++                ("i2", _) => self.i2 = signature,
++                ("i3", _) => self.i3 = signature,
++                ("i4", _) => self.i4 = signature,
++                ("i5", _) => self.i5 = signature,
++                ("s1" | "s2" | "s3" | "s4", Some(0)) => {}
++                ("h1", Some(1)) | ("h2", Some(2)) | ("h3", Some(3)) | ("h4", Some(4)) => {}
++                ("s1" | "s2" | "s3" | "s4" | "h1" | "h2" | "h3" | "h4", _) => {
++                    log::warn!("[-] {key} = {value} is ignored: cloudflare only answers plain wireguard headers");
++                }
++                _ => log::warn!("[-] unknown amneziawg setting '{key}'"),
++            }
++        }
++        if self.jmax < self.jmin {
++            self.jmax = self.jmin;
++        }
++        self
++    }
++
+     pub fn is_enabled(&self) -> bool {
+         self.jc > 0 || self.i1.is_some()
+     }
+ }
+ 
++/// The named profile, with any AmneziaWG settings in `WARP_AWG` over it.
+ pub fn from_profile(name: &str) -> WarpNoizeConfig {
++    let profile = named_profile(name);
++    match std::env::var("WARP_AWG") {
++        Ok(spec) if !spec.trim().is_empty() => profile.with_awg(&spec),
++        _ => profile,
++    }
++}
++
++fn named_profile(name: &str) -> WarpNoizeConfig {
+     match name.trim().to_ascii_lowercase().as_str() {
++        "amnezia" | "amneziawg" | "awg" => WarpNoizeConfig::amnezia(),
+         "off" | "none" => WarpNoizeConfig::off(),
+         "light" => WarpNoizeConfig::light(),
+         "firewall" => WarpNoizeConfig::firewall(),
+@@ -424,6 +485,21 @@
+     }
+ 
+     #[test]
++    fn amnezia_settings_override_the_profile() {
++        let cfg = WarpNoizeConfig::off().with_awg("Jc = 5\nJmin = 30; Jmax = 20\nI1 = <r 10>\nH1 = 1\nS1 = 0");
++        assert_eq!(cfg.jc_before_hs, 5);
++        assert_eq!((cfg.jmin, cfg.jmax), (30, 30));
++        assert_eq!(cfg.i1.as_deref(), Some("<r 10>"));
++    }
++
++    #[test]
++    fn the_amnezia_profile_sends_only_plain_junk() {
++        let cfg = named_profile("AmneziaWG");
++        assert_eq!((cfg.jc_before_hs, cfg.jmin, cfg.jmax), (4, 40, 70));
++        assert!(cfg.i1.is_none());
++    }
++
++    #[test]
+     fn a_profile_name_is_matched_regardless_of_case_or_padding() {
+         assert_eq!(from_profile("  GFW  ").jc, WarpNoizeConfig::gfw().jc);
+     }
+diff -ruN a/warp/src/wg_prober.rs warp-src/warp/src/wg_prober.rs
+--- a/warp/src/wg_prober.rs	2026-12-17 16:36:54.153631183 +0000
++++ warp-src/warp/src/wg_prober.rs	2026-12-17 16:37:20.220801502 +0000
+@@ -21,19 +21,25 @@
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum WgScanMode {
+     Turbo,
++    Swift,
+     Balanced,
+     Thorough,
+     Verified,
+     Ironclad,
++    /// Wide and quick at once: many probes over a large sample, returning a
++    /// few seconds after the first answer or once a handful are in hand.
++    Smart,
+ }
+ 
+ impl WgScanMode {
+     pub fn parse(s: &str) -> WgScanMode {
+         match s.trim().to_lowercase().as_str() {
+             "turbo" | "fast" => WgScanMode::Turbo,
++            "swift" | "quick" => WgScanMode::Swift,
+             "thorough" | "deep" | "pro" => WgScanMode::Thorough,
+             "verified" | "proven" | "stealth" | "quiet" => WgScanMode::Verified,
+             "ironclad" | "real" | "verify" | "guaranteed" => WgScanMode::Ironclad,
++            "smart" | "auto" => WgScanMode::Smart,
+             _ => WgScanMode::Balanced,
+         }
+     }
+@@ -41,10 +47,12 @@
+     pub fn label(&self) -> &'static str {
+         match self {
+             WgScanMode::Turbo => "turbo",
++            WgScanMode::Swift => "swift",
+             WgScanMode::Balanced => "balanced",
+             WgScanMode::Thorough => "thorough",
+             WgScanMode::Verified => "verified",
+             WgScanMode::Ironclad => "ironclad",
++            WgScanMode::Smart => "smart",
+         }
+     }
+ 
+@@ -61,6 +69,19 @@
+                 sample_per_cidr: 40,
+                 pool_port_waves: 1,
+             },
++            // See ScanMode::Swift: the fastest of what answers within a short
++            // window after the first reply.
++            WgScanMode::Swift => WgStrategy {
++                concurrency: 12,
++                per_probe_timeout: Duration::from_millis(6000),
++                overall_deadline: Duration::from_secs(60),
++                quiet_after_first: Duration::from_millis(2000),
++                target_successes: 1,
++                early_exit_first: false,
++                full_subnet: false,
++                sample_per_cidr: 120,
++                pool_port_waves: 2,
++            },
+             WgScanMode::Balanced => WgStrategy {
+                 concurrency: 8,
+                 per_probe_timeout: Duration::from_millis(7000),
+@@ -105,6 +126,17 @@
+                 sample_per_cidr: 120,
+                 pool_port_waves: 3,
+             },
++            WgScanMode::Smart => WgStrategy {
++                concurrency: 16,
++                per_probe_timeout: Duration::from_millis(5000),
++                overall_deadline: Duration::from_secs(60),
++                quiet_after_first: Duration::from_millis(3000),
++                target_successes: 4,
++                early_exit_first: false,
++                full_subnet: false,
++                sample_per_cidr: 160,
++                pool_port_waves: 3,
++            },
+         }
+     }
+ }
+@@ -148,7 +180,28 @@
+     mode: WgScanMode,
+     want: usize,
+ ) -> Result<Vec<WgProbeResult>> {
++    hunt_wg_endpoints_keeping(probe, mode, want, want).await
++}
++
++/// A normal single-endpoint scan, timed like `hunt_best_wg_endpoint`, that hands back up to
++/// `keep` endpoints on separate addresses, best first: the winner and the runners-up it found on
++/// the way, which a caller can keep for later instead of scanning again.
++pub async fn hunt_wg_endpoints_ranked(
++    probe: &WgProbe,
++    mode: WgScanMode,
++    keep: usize,
++) -> Result<Vec<WgProbeResult>> {
++    hunt_wg_endpoints_keeping(probe, mode, 1, keep).await
++}
++
++async fn hunt_wg_endpoints_keeping(
++    probe: &WgProbe,
++    mode: WgScanMode,
++    want: usize,
++    keep: usize,
++) -> Result<Vec<WgProbeResult>> {
+     let want = want.max(1);
++    let keep = keep.max(want);
+     let mut st = mode.strategy();
+     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
+     let timeout = st.per_probe_timeout;
+@@ -268,7 +321,7 @@
+         log::info!("[+] wg endpoint {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
+     }
+ 
+-    Ok(picked.into_iter().take(want).collect())
++    Ok(picked.into_iter().take(keep).collect())
+ }
+ 
+ fn distinct_by_ip(found: &[WgProbeResult]) -> Vec<WgProbeResult> {
+diff -ruN a/warp/src/wireguard.rs warp-src/warp/src/wireguard.rs
+--- a/warp/src/wireguard.rs	2026-12-17 16:36:54.154631190 +0000
++++ warp-src/warp/src/wireguard.rs	2026-12-17 16:37:20.220801502 +0000
+@@ -142,10 +142,14 @@
+     }
+ 
+     pub async fn run(self, mut outbound_rx: mpsc::Receiver<Vec<u8>>) -> Result<()> {
+-        let sock_r = self.sock.clone();
+-        let sock_w = self.sock.clone();
+-        let sock_t = self.sock.clone();
+-        let sock_h = self.sock.clone();
++        // The socket can be swapped for one on a fresh local port while the
++        // tunnel runs (see the health task), so every task reads the current one.
++        let (sock_tx, sock_rx) = tokio::sync::watch::channel(self.sock.clone());
++        let mut sock_rx_r = sock_rx.clone();
++        let sock_rx_w = sock_rx.clone();
++        let sock_rx_t = sock_rx.clone();
++        let mut sock_h = self.sock.clone();
++        let warpnoize_h = self.warpnoize.clone();
+         let tunn_r = self.tunn.clone();
+         let tunn_w = self.tunn.clone();
+         let tunn_t = self.tunn.clone();
+@@ -168,7 +172,17 @@
+             let mut tmp = vec![0u8; MAX_PACKET];
+             let mut transient_errors = 0u32;
+             loop {
+-                match sock_r.recv(&mut buf).await {
++                let sock_r = sock_rx_r.borrow_and_update().clone();
++                let received = tokio::select! {
++                    received = sock_r.recv(&mut buf) => received,
++                    changed = sock_rx_r.changed() => {
++                        if changed.is_err() {
++                            break;
++                        }
++                        continue;
++                    }
++                };
++                match received {
+                     Ok(0) => {}
+                     Ok(n) => {
+                         transient_errors = 0;
+@@ -223,6 +237,7 @@
+             let mut out_buf = vec![0u8; MAX_PACKET];
+             let mut post_hs_junk_sent = false;
+             while let Some(ip_packet) = outbound_rx.recv().await {
++                let sock_w = sock_rx_w.borrow().clone();
+                 let mut tunn = tunn_w.lock().await;
+ 
+                 match tunn.encapsulate(&ip_packet, &mut out_buf) {
+@@ -263,6 +278,7 @@
+             let mut tmp = vec![0u8; MAX_PACKET];
+             loop {
+                 interval.tick().await;
++                let sock_t = sock_rx_t.borrow().clone();
+                 let mut tunn = tunn_t.lock().await;
+                 if let TunnResult::WriteToNetwork(pkt) = tunn.update_timers(&mut tmp) {
+                     let mut pkt_vec = pkt.to_vec();
+@@ -278,12 +294,47 @@
+         });
+ 
+         let stale_timeout = wg_stale_timeout();
++        let roam_after = wg_roam_after();
+         let health_task = tokio::spawn(async move {
+             let mut out_buf = vec![0u8; MAX_PACKET];
++            let mut roamed_at: Option<Instant> = None;
++            // Keeps the detour of the socket in use alive once it replaces the first.
++            let mut _roamed_detour: Option<crate::upstream::DetourGuard> = None;
+             loop {
+                 tokio::time::sleep(health_check_pause()).await;
+ 
+                 let idle = last_valid_rx_h.lock().elapsed();
++                // Filters here often cut one UDP flow (one source port) after
++                // heavy use and leave the next alone. Rather than declare the
++                // tunnel dead, move to a fresh local port and handshake again:
++                // the session, its keys and every connection inside it stay.
++                let due = roamed_at.map_or(true, |at| at.elapsed() >= roam_after);
++                if idle >= roam_after && idle < stale_timeout && due {
++                    match crate::upstream::bind_via_upstream(peer).await {
++                        Ok((fresh, _, detour)) => {
++                            let fresh = Arc::new(fresh);
++                            log::warn!(
++                                "[wg] no data from peer {} in {:?}; moving to a new local port and handshaking again",
++                                peer,
++                                idle
++                            );
++                            warpnoize::apply_obfuscation(&fresh, peer, &warpnoize_h).await;
++                            let mut tunn = tunn_h.lock().await;
++                            if let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(&mut out_buf, true) {
++                                let mut pkt_vec = pkt.to_vec();
++                                inject_client_id(&mut pkt_vec, &client_id_h);
++                                drop(tunn);
++                                let _ = fresh.send(&pkt_vec).await;
++                            }
++                            sock_h = fresh.clone();
++                            _roamed_detour = Some(detour);
++                            let _ = sock_tx.send(fresh);
++                            roamed_at = Some(Instant::now());
++                            continue;
++                        }
++                        Err(e) => log::debug!("[wg] could not open a new local port: {e}"),
++                    }
++                }
+                 if idle >= stale_timeout {
+                     log::warn!(
+                         "[wg] no valid data from peer {} in {:?}; tunnel considered dead",
+@@ -346,13 +397,23 @@
+     WG_HEALTHCHECK_INTERVAL - WG_HEALTHCHECK_JITTER + Duration::from_millis(offset)
+ }
+ 
++/// How long without a valid packet before the tunnel moves to a new local port.
++fn wg_roam_after() -> Duration {
++    let secs = crate::settings::var("WARP_WG_ROAM_SECS")
++        .ok()
++        .and_then(|v| v.parse::<u64>().ok())
++        .filter(|&v| v > 0)
++        .unwrap_or(6);
++    Duration::from_secs(secs)
++}
++
+ fn wg_stale_timeout() -> Duration {
+     let secs = crate::settings::var("WARP_WG_STALE_SECS")
+         .ok()
+         .and_then(|v| v.parse::<u64>().ok())
+         .filter(|&v| v > 0)
+         .map(|v| v.min(86_400))
+-        .unwrap_or(10);
++        .unwrap_or(30);
+     Duration::from_secs(secs)
+ }
+ 

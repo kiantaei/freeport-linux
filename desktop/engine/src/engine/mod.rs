@@ -5,6 +5,8 @@
 mod attempt;
 mod board;
 mod cache;
+mod native_exit;
+mod relay;
 mod scout;
 mod upgrade;
 mod core;
@@ -30,6 +32,8 @@ pub enum Phase {
     Preparing,
     Scanning,
     Connecting,
+    /// Bringing the region-unlock relay up behind the tunnel.
+    Unlocking,
     Connected,
     Reconnecting { attempt: u32, reason: String },
     Disconnecting,
@@ -50,6 +54,8 @@ pub struct Status {
     pub since: Option<Instant>,
     pub exit: Option<Trace>,
     pub claude: Option<ClaudeReach>,
+    /// A region-unlock relay is carrying the traffic behind the tunnel.
+    pub relayed: bool,
     /// Round trips through the whole session, newest last.
     pub latency: Vec<u64>,
 }
@@ -63,6 +69,7 @@ impl Default for Status {
             since: None,
             exit: None,
             claude: None,
+            relayed: false,
             latency: Vec::new(),
         }
     }
@@ -89,6 +96,9 @@ pub struct Engine {
     control: tokio::sync::Mutex<()>,
     pub(crate) core: core::Core,
     pub(crate) cache: cache::EndpointCache,
+    /// The region-unlock relay: Psiphon behind the tunnel for an exit
+    /// outside Cloudflare. Idle until a session turns it on.
+    pub(crate) relay: relay::Relay,
     /// Edges found too slow for video this session; scans and the shared
     /// list skip them.
     pub(crate) slow: Mutex<std::collections::HashSet<std::net::SocketAddr>>,
@@ -111,6 +121,7 @@ impl Engine {
             control: tokio::sync::Mutex::new(()),
             core: core::Core::default(),
             cache: cache::EndpointCache::load(),
+            relay: relay::Relay::default(),
             slow: Mutex::new(Default::default()),
             upgrade_to: Mutex::new(None),
             upgrades: Default::default(),
@@ -198,6 +209,7 @@ impl Engine {
             log::info!(target: "freeport", "[*] disconnected");
         }
         self.front.point_at(0);
+        self.relay.stop().await;
         self.status.send_replace(Status::default());
     }
 

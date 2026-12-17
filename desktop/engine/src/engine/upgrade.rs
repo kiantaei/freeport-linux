@@ -30,13 +30,11 @@ const TRIAL_WINDOW: Duration = Duration::from_millis(2_500);
 /// What the hold loop ends with when a faster edge is ready.
 pub(super) const UPGRADE_READY: &str = "a faster edge is ready; moving onto it";
 
-/// The edge the next attempt opens first: its protocol's settings, the edge,
-/// and whether Automatic chose it.
+/// The edge the next attempt opens first: its protocol's settings, the edge.
 #[derive(Clone)]
 pub(crate) struct Upgrade {
     pub settings: Settings,
     pub endpoint: Endpoint,
-    pub via_auto: bool,
 }
 
 /// Whether an edge measured at `found` is worth leaving `current` for.
@@ -47,7 +45,7 @@ pub(super) fn worth_it(current: u64, found: u64) -> bool {
 impl Engine {
     /// Looks for an edge faster than `current` while the session runs; when
     /// one is measured it is left in `upgrade_to` for the hold loop to see.
-    pub(super) async fn look_for_upgrade(self: Arc<Self>, settings: Settings, current: Endpoint, kbps: u64, via_auto: bool) {
+    pub(super) async fn look_for_upgrade(self: Arc<Self>, settings: Settings, current: Endpoint, kbps: u64) {
         let protocol = settings.protocol;
         let Ok(identity) = self.core.probe_identity(protocol).await else { return };
         let mut tried: HashSet<SocketAddr> = HashSet::from([current.socket()]);
@@ -78,7 +76,7 @@ impl Engine {
                     );
                     self.slow.lock().insert(current.socket());
                     let found = Endpoint { rtt_ms: m.first_byte_ms, ..edge };
-                    *self.upgrade_to.lock() = Some(Upgrade { settings, endpoint: found, via_auto });
+                    *self.upgrade_to.lock() = Some(Upgrade { settings, endpoint: found });
                     return;
                 }
                 Some(m) => log::info!(target: "freeport", "[*] {} {} carries {} KB/s; staying on the current edge", protocol.name(), edge.socket(), m.kbps),

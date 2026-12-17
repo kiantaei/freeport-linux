@@ -1,21 +1,18 @@
-//! The proxies apps talk to: SOCKS5 and HTTP on fixed ports.
+//! The proxy apps talk to: one SOCKS5 listener on a fixed port.
 //!
-//! Whatever carries the session behind them — the core's own SOCKS port, or
-//! Psiphon's when region unlock is on — moves to a fresh port on every
-//! reconnect. The front ports never move, so a browser, the system proxy or
-//! `HTTPS_PROXY` set once keeps working, and every byte passes one place
-//! where it can be counted for the dashboard.
+//! Whatever carries the session behind it — the core's own SOCKS port — moves
+//! to a fresh port on every reconnect. The front port never moves, so a
+//! client set once keeps working, and every byte passes one place where it
+//! can be counted.
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use parking_lot::Mutex;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-
-use super::{http, socks};
 
 #[derive(Default)]
 pub struct Stats {
@@ -24,120 +21,82 @@ pub struct Stats {
     pub open: AtomicU64,
 }
 
-#[derive(Clone)]
+/// The state every relayed connection works on, shared with the accept task.
+struct Inner {
+    upstream: AtomicU16,
+    stats: Stats,
+    port: AtomicU16,
+}
+
+/// Owns the SOCKS5 listener for as long as it lives; dropping it stops
+/// accepting, and connections already open carry on.
 pub struct Front {
-    upstream: Arc<AtomicU16>,
-    pub stats: Arc<Stats>,
-    ports: Arc<Mutex<Bound>>,
-}
-
-/// The listening ports and the tasks accepting on them.
-struct Bound {
-    socks: Listening,
-    http: Listening,
-}
-
-struct Listening {
-    port: u16,
+    inner: Arc<Inner>,
     task: Option<JoinHandle<()>>,
 }
 
-impl Listening {
-    const NONE: Listening = Listening { port: 0, task: None };
+impl Drop for Front {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl Front {
-    /// Binds both ports; nothing is carried until [`Front::point_at`].
-    pub async fn bind(socks_port: u16, http_port: u16) -> Result<Front> {
-        let socks = listen(socks_port).await?;
-        let http = listen(http_port).await?;
-        let front = Front {
-            upstream: Arc::new(AtomicU16::new(0)),
-            stats: Arc::new(Stats::default()),
-            ports: Arc::new(Mutex::new(Bound { socks: Listening::NONE, http: Listening::NONE })),
-        };
-        let bound = Bound { socks: front.serve_on(socks, Kind::Socks)?, http: front.serve_on(http, Kind::Http)? };
-        *front.ports.lock() = bound;
-        Ok(front)
-    }
-
-    fn serve_on(&self, listener: TcpListener, kind: Kind) -> Result<Listening> {
+    /// Binds the SOCKS5 port on `host`; nothing is carried until
+    /// [`Front::point_at`].
+    pub async fn bind(host: IpAddr, socks_port: u16) -> Result<Front> {
+        let listener = listen(host, socks_port).await?;
         let port = listener.local_addr()?.port();
-        Ok(Listening { port, task: Some(tokio::spawn(serve(listener, self.clone(), kind))) })
+        let inner = Arc::new(Inner {
+            upstream: AtomicU16::new(0),
+            stats: Stats::default(),
+            port: AtomicU16::new(port),
+        });
+        let task = tokio::spawn(serve(listener, inner.clone()));
+        Ok(Front { inner, task: Some(task) })
     }
 
-    /// Moves the proxies to new ports while running. The new ports are taken
-    /// before the old ones are let go, so a port that cannot be had leaves
-    /// everything as it was; connections already open carry on either way.
-    pub async fn rebind(&self, socks_port: u16, http_port: u16) -> Result<()> {
-        let (old_socks, old_http) = self.ports();
-        let socks = match socks_port != old_socks {
-            true => Some(listen(socks_port).await?),
-            false => None,
-        };
-        let http = match http_port != old_http {
-            true => Some(listen(http_port).await?),
-            false => None,
-        };
-        let socks = socks.map(|listener| self.serve_on(listener, Kind::Socks)).transpose()?;
-        let http = http.map(|listener| self.serve_on(listener, Kind::Http)).transpose()?;
-        let mut guard = self.ports.lock();
-        let bound = &mut *guard;
-        for (slot, fresh) in [(&mut bound.socks, socks), (&mut bound.http, http)] {
-            if let Some(fresh) = fresh {
-                if let Some(task) = std::mem::replace(slot, fresh).task {
-                    task.abort();
-                }
-            }
-        }
-        log::info!(target: "freeport", "[+] proxies on SOCKS5 127.0.0.1:{socks_port} · HTTP 127.0.0.1:{http_port}");
-        Ok(())
+    /// The SOCKS5 port being listened on.
+    pub fn port(&self) -> u16 {
+        self.inner.port.load(Ordering::SeqCst)
     }
 
-    /// The SOCKS5 and HTTP ports being listened on.
-    pub fn ports(&self) -> (u16, u16) {
-        let bound = self.ports.lock();
-        (bound.socks.port, bound.http.port)
+    /// The byte counters of the relayed connections.
+    pub fn stats(&self) -> &Stats {
+        &self.inner.stats
     }
 
     /// Sends new connections to the SOCKS5 proxy on this local port; 0 refuses them.
     pub fn point_at(&self, port: u16) {
-        self.upstream.store(port, Ordering::SeqCst);
+        self.inner.upstream.store(port, Ordering::SeqCst);
     }
 
     pub fn upstream(&self) -> u16 {
-        self.upstream.load(Ordering::SeqCst)
+        self.inner.upstream.load(Ordering::SeqCst)
     }
 }
 
-async fn listen(port: u16) -> Result<TcpListener> {
-    TcpListener::bind(("127.0.0.1", port))
+async fn listen(host: IpAddr, port: u16) -> Result<TcpListener> {
+    TcpListener::bind((host, port))
         .await
-        .with_context(|| format!("127.0.0.1:{port} is taken; is another Freeport or proxy running?"))
+        .with_context(|| format!("{host}:{port} is taken; is another Freeport or proxy running?"))
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Socks,
-    Http,
-}
-
-async fn serve(listener: TcpListener, front: Front, kind: Kind) {
+async fn serve(listener: TcpListener, inner: Arc<Inner>) {
     loop {
         let Ok((client, _)) = listener.accept().await else { continue };
-        let front = front.clone();
+        let inner = inner.clone();
         tokio::spawn(async move {
-            let port = front.upstream();
+            let port = inner.upstream.load(Ordering::SeqCst);
             if port == 0 {
                 return;
             }
             let _ = client.set_nodelay(true);
-            front.stats.open.fetch_add(1, Ordering::Relaxed);
-            let outcome = match kind {
-                Kind::Socks => relay_socks(client, port, &front.stats).await,
-                Kind::Http => relay_http(client, port, &front.stats).await,
-            };
-            front.stats.open.fetch_sub(1, Ordering::Relaxed);
+            inner.stats.open.fetch_add(1, Ordering::Relaxed);
+            let outcome = relay_socks(client, port, &inner.stats).await;
+            inner.stats.open.fetch_sub(1, Ordering::Relaxed);
             if let Err(e) = outcome {
                 log::debug!(target: "freeport", "[-] proxy connection ended: {e:#}");
             }
@@ -149,26 +108,6 @@ async fn serve(listener: TcpListener, front: Front, kind: Kind) {
 async fn relay_socks(client: TcpStream, port: u16, stats: &Stats) -> Result<()> {
     let upstream = TcpStream::connect(("127.0.0.1", port)).await.context("the tunnel's proxy is not answering")?;
     let _ = upstream.set_nodelay(true);
-    splice(client, upstream, stats).await
-}
-
-async fn relay_http(mut client: TcpStream, port: u16, stats: &Stats) -> Result<()> {
-    let request = http::read_head(&mut client).await?;
-    let mut upstream = TcpStream::connect(("127.0.0.1", port)).await.context("the tunnel's proxy is not answering")?;
-    let _ = upstream.set_nodelay(true);
-    if let Err(e) = socks::connect(&mut upstream, &request.host, request.port).await {
-        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n").await;
-        return Err(e);
-    }
-    match &request.forward {
-        // CONNECT: tell the client the tunnel is open, then stay out of the way.
-        None => client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?,
-        Some(head) => upstream.write_all(head).await?,
-    }
-    if !request.rest.is_empty() {
-        upstream.write_all(&request.rest).await?;
-        stats.up.fetch_add(request.rest.len() as u64, Ordering::Relaxed);
-    }
     splice(client, upstream, stats).await
 }
 
@@ -202,40 +141,27 @@ where
 }
 
 #[cfg(test)]
-mod rebind_tests {
+mod bind_tests {
     use super::*;
     use crate::net::ports;
-
-    /// Two free ports from `base`, below the range the system hands out for
-    /// port 0, so tests running side by side never draw the same one.
-    fn free_pair(base: u16) -> (u16, u16) {
-        let a = ports::free_from(base).unwrap();
-        (a, ports::free_from(a + 1).unwrap())
-    }
+    use std::net::Ipv4Addr;
 
     #[tokio::test]
-    async fn the_proxies_move_to_new_ports_while_running() {
+    async fn the_front_holds_its_port_and_stays_put() {
         let _serial = crate::net::serial();
-        let (socks, http) = free_pair(43_100);
-        let front = Front::bind(socks, http).await.unwrap();
+        let socks = ports::free_from(43_100).unwrap();
+        let front = Front::bind(IpAddr::from(Ipv4Addr::LOCALHOST), socks).await.unwrap();
+        assert_eq!(front.port(), socks);
         assert!(!ports::is_free(socks));
-        let (new_socks, new_http) = free_pair(43_200);
-        front.rebind(new_socks, new_http).await.unwrap();
-        assert_eq!(front.ports(), (new_socks, new_http));
+        drop(front);
         assert!(ports::await_released(socks, std::time::Duration::from_secs(1)).await);
-        assert!(ports::await_released(http, std::time::Duration::from_secs(1)).await);
-        assert!(!ports::is_free(new_socks) && !ports::is_free(new_http));
     }
 
     #[tokio::test]
-    async fn a_taken_port_leaves_the_old_ones_in_place() {
+    async fn a_taken_port_is_an_error_not_a_crash() {
         let _serial = crate::net::serial();
-        let (socks, http) = free_pair(43_300);
-        let front = Front::bind(socks, http).await.unwrap();
         let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = holder.local_addr().unwrap().port();
-        assert!(front.rebind(taken, free_pair(43_400).1).await.is_err());
-        assert_eq!(front.ports(), (socks, http));
-        assert!(!ports::is_free(socks));
+        assert!(Front::bind(IpAddr::from(Ipv4Addr::LOCALHOST), taken).await.is_err());
     }
 }

@@ -1,6 +1,9 @@
-# Builds Freeport for Windows, macOS and Linux and attaches the installers
-# to the release. Runs when a release is published, or by hand from the
-# Actions tab (then the files are left as workflow artifacts).
+# Builds the Freeport CLI for Ubuntu x64 and attaches the binary to the
+# release. Runs when a release is published, or by hand from the Actions tab
+# (then the file is left as a workflow artifact).
+#
+# ubuntu-22.04, so the binary runs on any glibc from 2.35 on; a newer runner
+# would quietly raise the floor for everyone.
 name: desktop
 
 on:
@@ -13,134 +16,50 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.name }}
-    # Android releases (v*) publish too; only desktop-* tags are built here.
+    name: linux-x64
     if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'desktop-')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macos-arm64
-            # os: macos-15 and macos-14 both cancel this job queued — the
-            # account's runner group currently offers no arm64 macOS runner
-            # (only macos-15-intel runs). Restore the dmg once it has one.
-            os: macos-15
-            target: aarch64-apple-darwin
-            arch: arm64
-          - name: macos-intel
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            arch: amd64
-          - name: windows-x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            arch: amd64
-          # ubuntu-22.04, so the binaries run on any glibc from 2.35 on;
-          # a newer runner would quietly raise the floor for everyone.
-          - name: linux-x64
-            os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            arch: amd64
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-22.04
     defaults:
       run:
         shell: bash
     steps:
-      # Windows runners turn LF into CRLF on checkout, which breaks the
-      # core's rename and the patches; keep every file byte for byte.
-      - run: git config --global core.autocrlf false
-
       - uses: actions/checkout@v4
-        with:
-          path: freeport
 
+      # BoringSSL's build wants Go for its generators and CMake for itself;
+      # bindgen wants libclang. CMake is already on the runner image.
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.22.x"
           cache: false
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      # BoringSSL's Windows build wants NASM for its assembly.
-      - if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
-
-      # Tauri's Linux build links the GTK/WebKit stack it runs against,
-      # AppImage bundling wants patchelf and file(1), and the pacman
-      # package step compresses with zstd.
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf file zstd
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
       - name: Core sources
-        run: freeport/desktop/scripts/fetch-core.sh
-
-      - name: Psiphon
-        run: freeport/desktop/scripts/build-psiphon.sh ${{ matrix.arch }}
-
-      # Arti and Snowflake, for the Tor protocol, as the Android app ships them.
-      - name: Tor
-        run: freeport/desktop/scripts/build-tor.sh ${{ matrix.target }}
-
-      # sing-box, as the TUN mode helper.
-      - name: TUN helper
-        shell: bash
-        run: freeport/desktop/scripts/build-singbox.sh ${{ matrix.target }}
-
-      # Xray, for the V2Ray protocol (public configs).
-      - name: V2Ray helper
-        shell: bash
-        run: freeport/desktop/scripts/build-xray.sh ${{ matrix.target }}
+        run: desktop/scripts/fetch-core.sh
 
       - name: Tests
-        working-directory: freeport/desktop
-        run: cargo test -p freeport-engine -p freeport-desktop
+        working-directory: desktop
+        run: cargo test -p freeport-engine
 
       - name: Build
-        working-directory: freeport/desktop/app
+        working-directory: desktop
         env:
           RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/build
-        run: |
-          # The config's bundle list is the desktop pair's; Linux names its
-          # own here, so the other runners never see Linux-only targets.
-          bundles=""
-          if [ "${{ runner.os }}" = "Linux" ]; then bundles="--bundles appimage,deb,rpm"; fi
-          npx -y @tauri-apps/cli@2 build --target ${{ matrix.target }} $bundles
+        run: cargo build --release -p freeport-cli
 
       - name: Collect
-        id: collect
         run: |
-          version="$(grep -m1 '"version"' freeport/desktop/app/tauri.conf.json | sed -E 's/.*"([0-9.]+)".*/\1/')"
-          out="$GITHUB_WORKSPACE/out"
-          mkdir -p "$out"
-          bundle="freeport/desktop/target/${{ matrix.target }}/release/bundle"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "$bundle"/nsis/*.exe "$out/freeport-$version-windows-x64-setup.exe"
-          elif [ "${{ runner.os }}" = "Linux" ]; then
-            cp "$bundle"/appimage/*.AppImage "$out/freeport-$version-linux-x64.AppImage"
-            cp "$bundle"/deb/*.deb "$out/freeport-$version-linux-x64.deb"
-            cp "$bundle"/rpm/*.rpm "$out/freeport-$version-linux-x64.rpm"
-            # Tauri's pacman bundler only emits a PKGBUILD for makepkg, so
-            # the compiled Arch package is assembled here instead.
-            python3 freeport/desktop/scripts/package-pacman.py \
-              --version "$version" \
-              --binary "freeport/desktop/target/${{ matrix.target }}/release" \
-              --icons freeport/desktop/app/icons \
-              --license freeport/LICENSE \
-              --out "$out/freeport-$version-linux-x64.pkg.tar.zst"
-          else
-            cp "$bundle"/dmg/*.dmg "$out/freeport-$version-${{ matrix.name }}.dmg"
-          fi
-          ls -la "$out"
+          version="$(grep -m1 '^version' desktop/cli/Cargo.toml | sed -E 's/.*"([0-9.]+)".*/\1/')"
+          mkdir -p out
+          cp desktop/target/release/freeport "out/freeport-$version-linux-x64"
+          chmod +x "out/freeport-$version-linux-x64"
+          ls -la out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: freeport-${{ matrix.name }}
+          name: freeport-linux-x64
           path: out/*
 
       - name: Attach to the release

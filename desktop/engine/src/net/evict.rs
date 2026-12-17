@@ -30,8 +30,8 @@ pub async fn evict(port: u16) -> Vec<Holder> {
 }
 
 fn is_system(pid: u32) -> bool {
-    // 0 and 1 are the kernel and init/launchd; 4 is the Windows System process.
-    pid <= 1 || (cfg!(windows) && pid == 4)
+    // 0 and 1 are the kernel and init.
+    pid <= 1
 }
 
 /// The listeners on `port`.
@@ -75,29 +75,6 @@ fn parse_pids(text: &str) -> Vec<u32> {
     text.lines().filter_map(|line| line.trim().parse().ok()).collect()
 }
 
-#[cfg(windows)]
-fn listening_pids(port: u16) -> Vec<u32> {
-    let Ok(out) = hidden(Command::new("netstat").args(["-ano", "-p", "TCP"])).output() else {
-        return Vec::new();
-    };
-    parse_netstat(&String::from_utf8_lossy(&out.stdout), port)
-}
-
-/// Picks the owners of LISTENING rows on `port` out of `netstat -ano`.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_netstat(text: &str, port: u16) -> Vec<u32> {
-    let suffix = format!(":{port}");
-    text.lines()
-        .filter_map(|line| {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            match cols.as_slice() {
-                [_, local, _, state, pid] if local.ends_with(&suffix) && state.eq_ignore_ascii_case("LISTENING") => pid.parse().ok(),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
 #[cfg(unix)]
 fn name_of(pid: u32) -> String {
     Command::new("ps")
@@ -130,34 +107,9 @@ fn stop(pid: u32, force: bool) {
     unsafe { libc::kill(pid, if force { libc::SIGKILL } else { libc::SIGTERM }) };
 }
 
-#[cfg(windows)]
-fn stop(pid: u32, _force: bool) {
-    let _ = hidden(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"])).output();
-}
-
-#[cfg(windows)]
-fn hidden(command: &mut Command) -> &mut Command {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NO_WINDOW)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn netstat_rows_are_read_for_the_port_only() {
-        let text = "\
-  Proto  Local Address          Foreign Address        State           PID
-  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1012
-  TCP    127.0.0.1:1820         0.0.0.0:0              LISTENING       5512
-  TCP    127.0.0.1:18200        0.0.0.0:0              LISTENING       77
-  TCP    127.0.0.1:1820         127.0.0.1:50000        ESTABLISHED     5512
-  TCP    [::]:1820              [::]:0                 LISTENING       6100
-";
-        assert_eq!(parse_netstat(text, 1820), vec![5512, 6100]);
-    }
 
     #[test]
     fn system_processes_are_never_stopped() {

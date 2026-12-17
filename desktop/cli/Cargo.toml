@@ -1,0 +1,17 @@
+[package]
+name = "freeport-cli"
+version = "1.5.0"
+edition = "2021"
+description = "Freeport's CLI: WARP over MASQUE H2 behind one public SOCKS5 port"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "freeport"
+path = "src/main.rs"
+
+[dependencies]
+freeport-engine = { path = "../engine" }
+tokio = { version = "1.52", features = ["full"] }
+anyhow = "1"
+log = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

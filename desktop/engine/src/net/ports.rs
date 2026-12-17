@@ -110,8 +110,7 @@ pub async fn await_carrying(port: u16, within: Duration) -> bool {
 
 /// Waits until real data comes back from outside Cloudflare through the
 /// proxy on `port`, or `within` runs out. A core that says it is up can
-/// still carry nothing: Psiphon reports a tunnel to a server that then
-/// stalls, a V2Ray config answers its test and drops the rest.
+/// still carry nothing: an edge grants the handshake and then stalls.
 pub async fn await_reaching(port: u16, within: Duration) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -133,14 +132,6 @@ pub async fn await_released(port: u16, within: Duration) -> bool {
         sleep(Duration::from_millis(150)).await;
     }
     is_free(port)
-}
-
-/// Whether this machine has a route to the IPv6 internet. Asks the system
-/// for a route only: a UDP socket "connected" to a public address sends nothing.
-pub fn has_ipv6() -> bool {
-    std::net::UdpSocket::bind("[::]:0")
-        .and_then(|socket| socket.connect("[2606:4700:4700::1111]:53"))
-        .is_ok()
 }
 
 #[cfg(test)]

@@ -15,8 +15,10 @@ use crate::settings;
 
 /// Fast enough that looking for better is not worth a slower connection.
 pub const GOOD_KBPS: u64 = 1_500;
-/// What Automatic assumes of a protocol not measured yet; WireGuard leads.
+/// What a protocol not measured yet is assumed of, in the tests; WireGuard leads.
+#[cfg(test)]
 const UNMEASURED_WARM_KBPS: u64 = 1_000;
+#[cfg(test)]
 const UNMEASURED_KBPS: u64 = 800;
 const TTL_SECS: u64 = 7 * 24 * 3600;
 const FAILURE_TTL_SECS: u64 = 6 * 3600;
@@ -198,17 +200,8 @@ impl Tuner {
             .unwrap_or(tries[0])
     }
 
-    /// The best speed measured for `protocol`, any profile; None when never measured.
-    pub fn measured(&self, protocol: Protocol) -> Option<u64> {
-        let at = now();
-        every_recipe(protocol).into_iter().filter_map(|r| self.read(&key(protocol, r), at)).max()
-    }
-
-    /// What Automatic expects of `protocol`: its measured best, or a prior.
-    pub fn expected(&self, protocol: Protocol) -> u64 {
-        self.expected_at(protocol, now())
-    }
-
+    /// What a recipe search assumes of `protocol`, when nothing was measured.
+    #[cfg(test)]
     fn expected_at(&self, protocol: Protocol, at: u64) -> u64 {
         every_recipe(protocol)
             .into_iter()
@@ -225,6 +218,7 @@ impl Tuner {
 }
 
 /// Everything the tuner may have measured for `protocol`.
+#[cfg(test)]
 fn every_recipe(protocol: Protocol) -> Vec<Recipe> {
     let mut all: Vec<Recipe> = protocol.noize_choices().iter().flat_map(|n| recipes(protocol, *n).into_iter().chain(ladder(protocol, *n))).collect();
     all.dedup();

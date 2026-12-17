@@ -1,6 +1,6 @@
-//! Drives one session: route discovery, tunnel, region unlock, and the
-//! reconnect loop around them. The dashboard and the headless mode both
-//! watch [`Status`] and call [`Engine::connect`] / [`Engine::disconnect`].
+//! Drives one session: route discovery, the MASQUE H2 tunnel, and the
+//! reconnect loop around it. The CLI watches [`Status`] and calls
+//! [`Engine::connect`] / [`Engine::disconnect`].
 
 mod attempt;
 mod board;
@@ -9,10 +9,6 @@ mod scout;
 mod upgrade;
 mod core;
 mod health;
-mod probe;
-mod relay;
-pub mod configs;
-pub mod tor;
 pub(crate) mod tuner;
 
 use std::sync::Arc;
@@ -28,16 +24,12 @@ use crate::net::exit::{ClaudeReach, Trace};
 use crate::net::front::Front;
 use crate::settings::Settings;
 
-pub use relay::Relay;
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase {
     Idle,
     Preparing,
     Scanning,
     Connecting,
-    /// The tunnel is up and Psiphon is being started behind it.
-    Unlocking,
     Connected,
     Reconnecting { attempt: u32, reason: String },
     Disconnecting,
@@ -52,18 +44,14 @@ impl Phase {
 #[derive(Debug, Clone)]
 pub struct Status {
     pub phase: Phase,
-    /// The protocol carrying (or about to carry) the session — never Auto.
+    /// The protocol carrying (or about to carry) the session.
     pub protocol: Option<Protocol>,
-    pub via_auto: bool,
     pub endpoint: Option<Endpoint>,
     pub since: Option<Instant>,
-    pub relayed: bool,
     pub exit: Option<Trace>,
     pub claude: Option<ClaudeReach>,
     /// Round trips through the whole session, newest last.
     pub latency: Vec<u64>,
-    /// The V2Ray config carrying the session, by the name the V2Ray tab shows.
-    pub config: Option<String>,
 }
 
 impl Default for Status {
@@ -71,14 +59,11 @@ impl Default for Status {
         Status {
             phase: Phase::Idle,
             protocol: None,
-            via_auto: false,
             endpoint: None,
             since: None,
-            relayed: false,
             exit: None,
             claude: None,
             latency: Vec::new(),
-            config: None,
         }
     }
 }
@@ -99,26 +84,14 @@ pub struct Engine {
     pub front: Front,
     status: watch::Sender<Status>,
     session: Mutex<Option<JoinHandle<()>>>,
-    /// Serialises connect and disconnect, so quick key presses cannot leave
+    /// Serialises connect and disconnect, so quick presses cannot leave
     /// two sessions alive.
     control: tokio::sync::Mutex<()>,
     pub(crate) core: core::Core,
     pub(crate) cache: cache::EndpointCache,
-    pub(crate) relay: Relay,
-    pub(crate) tor: tor::Tor,
-    pub(crate) configs: configs::Configs,
-    pub(crate) mine: configs::mine::Mine,
     /// Edges found too slow for video this session; scans and the shared
     /// list skip them.
     pub(crate) slow: Mutex<std::collections::HashSet<std::net::SocketAddr>>,
-    /// The fastest edge this session dropped as slow; better than nothing
-    /// when nothing faster comes up.
-    pub(crate) best_slow: Mutex<Option<attempt::SlowEdge>>,
-    /// Set while `best_slow` is connected: the judge keeps it however slow.
-    pub(crate) settling: std::sync::atomic::AtomicBool,
-    /// Set while Automatic still has another found edge to compare: a slow
-    /// edge then makes way for it at once, without a new search.
-    pub(crate) auto_has_more: std::sync::atomic::AtomicBool,
     /// A faster edge found while a slow one carries the session; the next
     /// attempt opens it first.
     pub(crate) upgrade_to: Mutex<Option<upgrade::Upgrade>>,
@@ -126,13 +99,7 @@ pub struct Engine {
     pub(crate) upgrades: std::sync::atomic::AtomicU32,
     /// What the last judged edge carried, in KB/s.
     pub(crate) judged_kbps: std::sync::atomic::AtomicU64,
-    /// Protocols that answered Automatic's scan this session but carried
-    /// nothing; the next round tries them last.
-    pub(crate) benched: Mutex<Vec<crate::model::Protocol>>,
     pub(crate) tuner: tuner::Tuner,
-    /// Each protocol's last round trip on this network in ms; -1 when it did not answer.
-    pub(crate) reach: Mutex<std::collections::HashMap<Protocol, i64>>,
-    pub(crate) probing: std::sync::atomic::AtomicBool,
 }
 
 impl Engine {
@@ -144,20 +111,10 @@ impl Engine {
             control: tokio::sync::Mutex::new(()),
             core: core::Core::default(),
             cache: cache::EndpointCache::load(),
-            relay: Relay::default(),
-            tor: tor::Tor::default(),
-            configs: configs::Configs::default(),
-            mine: if cfg!(test) { configs::mine::Mine::default() } else { configs::mine::Mine::load() },
             slow: Mutex::new(Default::default()),
-            best_slow: Mutex::new(None),
-            settling: Default::default(),
-            auto_has_more: Default::default(),
             upgrade_to: Mutex::new(None),
             upgrades: Default::default(),
             judged_kbps: Default::default(),
-            benched: Mutex::new(Vec::new()),
-            reach: Mutex::new(Default::default()),
-            probing: Default::default(),
             tuner: if cfg!(test) { tuner::Tuner::default() } else { tuner::Tuner::load() },
         })
     }
@@ -200,16 +157,6 @@ impl Engine {
         }
     }
 
-    /// The person's own configs, for the V2Ray tab.
-    pub fn mine(&self) -> &configs::mine::Mine {
-        &self.mine
-    }
-
-    /// The public pool as the V2Ray tab lists it.
-    pub fn public_configs(&self) -> Vec<configs::names::Listed> {
-        self.configs.listing()
-    }
-
     pub fn watch(&self) -> watch::Receiver<Status> {
         self.status.subscribe()
     }
@@ -230,7 +177,6 @@ impl Engine {
     /// Starts a session with `settings`, replacing any that is running.
     pub async fn connect(self: &Arc<Self>, settings: Settings) {
         let _control = self.control.lock().await;
-        self.probing.store(false, std::sync::atomic::Ordering::SeqCst);
         self.stop_session().await;
         let engine = self.clone();
         let handle = tokio::spawn(async move { engine.run_session(settings).await });
@@ -251,12 +197,6 @@ impl Engine {
             let _ = handle.await;
             log::info!(target: "freeport", "[*] disconnected");
         }
-        // Aborting dropped the core job; Psiphon is a child process and is
-        // stopped here rather than left to the drop.
-        self.relay.stop().await;
-        self.tor.stop().await;
-        self.configs.stop().await;
-        self.mine.stop().await;
         self.front.point_at(0);
         self.status.send_replace(Status::default());
     }
@@ -266,35 +206,14 @@ impl Engine {
             Box::pin(self.clone().watch_network(chosen.clone()));
         let _network = NetworkWatch(tokio::spawn(watcher));
         let mut attempt: u32 = 0;
-        let mut fallback: usize = 0;
         let mut rotations: u32 = 0;
         self.slow.lock().clear();
-        *self.best_slow.lock() = None;
-        self.benched.lock().clear();
         *self.upgrade_to.lock() = None;
         self.upgrades.store(0, std::sync::atomic::Ordering::SeqCst);
+        // MASQUE H2 is the only transport; there is nothing to fall back to,
+        // so a failed attempt is retried on the same one after a backoff.
         loop {
-            let alternatives = chosen.protocol.alternatives();
-            let current = match fallback {
-                0 => chosen.clone(),
-                n => chosen.with_protocol(alternatives[n - 1]),
-            };
-            if fallback > 0 {
-                log::info!(
-                    target: "freeport",
-                    "[*] {} is not getting through, trying {}",
-                    chosen.protocol.name(),
-                    current.protocol.name()
-                );
-            }
-            let mut outcome = self.attempt_once(&current).await;
-            // A slow connection beats none: once nothing faster comes up,
-            // go back to the best edge dropped as slow.
-            if !outcome.connected && (!outcome.rotate || rotations >= MAX_ROTATIONS) {
-                if let Some(settled) = self.settle_for_slow().await {
-                    outcome = settled;
-                }
-            }
+            let outcome = self.attempt_once(&chosen).await;
             self.front.point_at(0);
             // A slow edge is swapped at once, while the status still says
             // connecting, rather than after a backoff.
@@ -306,14 +225,8 @@ impl Engine {
 
             if outcome.held >= STABLE {
                 attempt = 0;
-                fallback = 0;
             }
             attempt += 1;
-            if attempt % ATTEMPTS_PER_TRANSPORT == 0 {
-                fallback = (fallback + 1) % (alternatives.len() + 1);
-            }
-            // Never give up on its own: drops usually come from a network
-            // change or a sleeping Mac, and fix themselves.
             let wait = (BACKOFF * 2u32.pow((attempt - 1).min(6))).min(MAX_BACKOFF);
             log::warn!(
                 target: "freeport",
@@ -324,7 +237,7 @@ impl Engine {
             self.update(|status| {
                 *status = Status {
                     phase: Phase::Reconnecting { attempt, reason: outcome.reason.clone() },
-                    protocol: Some(current.protocol),
+                    protocol: Some(chosen.protocol),
                     ..Status::default()
                 }
             });
@@ -350,6 +263,5 @@ impl Outcome {
 
 const BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-const ATTEMPTS_PER_TRANSPORT: u32 = 2;
 const STABLE: Duration = Duration::from_secs(30);
 const MAX_ROTATIONS: u32 = 2;

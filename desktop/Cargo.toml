@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine", "app"]
+members = ["engine", "cli"]
 
 [profile.release]
 opt-level = 3

@@ -1,8 +1,7 @@
-//! Background trials while connected, as on the phone: each round tests one
-//! edge per protocol over the real line with a probe identity, measures it
-//! and shares the result, so the next connection — this Mac's and everyone
-//! else's — starts on a measured fast edge. Only runs while the person's
-//! traffic is quiet.
+//! Background trials while connected: each round tests one edge over the
+//! real line with a probe identity, measures it and shares the result, so
+//! the next connection — here and everyone else's — starts on a measured
+//! fast edge. Only runs while the person's traffic is quiet.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -21,7 +20,8 @@ use crate::settings::Settings;
 const FIRST_ROUND: Duration = Duration::from_secs(2 * 60);
 const ROUND_EVERY: Duration = Duration::from_secs(10 * 60);
 const ROUNDS: usize = 4;
-const PROTOCOLS: [Protocol; 3] = [Protocol::MasqueH2, Protocol::MasqueH3, Protocol::WireGuard];
+/// MASQUE H2 is the only transport there is.
+const PROTOCOLS: [Protocol; 1] = [Protocol::MasqueH2];
 
 const QUIET_BYTES_PER_SEC: u64 = 40 * 1024;
 const QUIET_SAMPLE: Duration = Duration::from_secs(5);
@@ -111,7 +111,7 @@ impl Engine {
     /// Waits for a quiet stretch on the front ports; false when none came.
     async fn await_quiet(&self) -> bool {
         let until = Instant::now() + QUIET_WAIT;
-        let moved = || self.front.stats.up.load(Ordering::Relaxed) + self.front.stats.down.load(Ordering::Relaxed);
+        let moved = || self.front.stats().up.load(Ordering::Relaxed) + self.front.stats().down.load(Ordering::Relaxed);
         while Instant::now() < until {
             let before = moved();
             tokio::time::sleep(QUIET_SAMPLE).await;

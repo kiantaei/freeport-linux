@@ -1,4 +1,6 @@
-//! What the person chose, kept in the app data folder (`~/Library/Application Support/Freeport` on macOS, `%APPDATA%\Freeport` on Windows).
+//! What the CLI runs with, kept in the data folder (`~/.local/share/Freeport`
+//! on Linux). MASQUE H2 on IPv4, one SOCKS5 port — everything else is
+//! Freeport's to choose.
 
 use std::fs;
 use std::path::PathBuf;
@@ -11,24 +13,15 @@ use crate::model::{IpVersion, Noize, Protocol, ScanMode};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Always MASQUE H2; the field stays because the engine's scan and
+    /// tunnel specs are written against the protocol vocabulary.
     pub protocol: Protocol,
-    /// What Home's button connects with. `protocol` is what the engine runs;
-    /// the V2Ray tab sets it to its own while it holds the connection, and
-    /// Home's choice waits here untouched.
-    pub home_protocol: Protocol,
     pub scan_mode: ScanMode,
     pub noize: Noize,
     pub ip_version: IpVersion,
-    /// The SOCKS5 port apps are pointed at. It stays the same whatever runs
+    /// The SOCKS5 port the proxy serves on. It stays the same whatever runs
     /// behind it, so a reconnect never breaks a configured app.
     pub socks_port: u16,
-    /// The HTTP proxy port, for the system proxy and `HTTPS_PROXY`.
-    pub http_port: u16,
-    pub region_unlock: bool,
-    /// Two-letter country for the region-unlock exit; empty lets Psiphon pick.
-    pub exit_country: String,
-    /// Point the system proxy at Freeport while connected.
-    pub system_proxy: bool,
     pub fetch_ech: bool,
     pub keepalive_secs: u16,
     pub fragment: bool,
@@ -39,28 +32,6 @@ pub struct Settings {
     /// MASQUE packet size the tuner is trying; 0 keeps the core's own. Not saved.
     #[serde(skip)]
     pub masque_mtu: u16,
-    /// Send traffic through a TUN interface, for programs that ignore proxies.
-    #[serde(default)]
-    pub tun: bool,
-    /// In TUN mode, only the apps in `proxied_apps`.
-    #[serde(default)]
-    pub tun_per_app: bool,
-    /// Offer the proxies to devices on the same Wi-Fi.
-    #[serde(default)]
-    pub lan_share: bool,
-    /// Apps Freeport opens through its proxy, leaving the rest of the system alone.
-    #[serde(default)]
-    pub proxied_apps: Vec<String>,
-    /// The per-app list steers the proxy: those apps open pointed at
-    /// Freeport, or, with `per_app_except`, away from it.
-    #[serde(default = "yes")]
-    pub proxy_per_app: bool,
-    /// The per-app list names the apps to leave out, not the ones to send.
-    #[serde(default)]
-    pub per_app_except: bool,
-    /// Open those apps as soon as a session comes up.
-    #[serde(default)]
-    pub open_apps_on_connect: bool,
     /// Which one-off upgrades of saved choices have run; 0 in older files.
     #[serde(default)]
     pub revision: u32,
@@ -71,34 +42,22 @@ fn yes() -> bool {
 }
 
 /// Bump with each upgrade in [`Settings::upgrade`].
-const REVISION: u32 = 1;
+const REVISION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            protocol: Protocol::Auto,
-            home_protocol: Protocol::Auto,
+            protocol: Protocol::MasqueH2,
             scan_mode: ScanMode::Smart,
             noize: Noize::Firewall,
             ip_version: IpVersion::V4,
             socks_port: 1819,
-            http_port: 1820,
-            region_unlock: true,
-            exit_country: String::new(),
-            system_proxy: false,
             fetch_ech: true,
             keepalive_secs: 5,
             fragment: false,
             pinned_peer: String::new(),
             auto_tune: true,
             masque_mtu: 0,
-            tun: false,
-            tun_per_app: false,
-            lan_share: false,
-            proxied_apps: Vec::new(),
-            proxy_per_app: true,
-            per_app_except: false,
-            open_apps_on_connect: false,
             revision: REVISION,
         }
     }
@@ -136,15 +95,21 @@ impl Settings {
 
     /// Everything but where traffic goes is Freeport's to choose: the scan,
     /// and the obfuscation, packet size and ClientHello split the tuner
-    /// learns from measured speed. Older saves and the window cannot pin them.
+    /// learns from measured speed. Saves and flags cannot pin them.
     pub fn automatic(self) -> Settings {
         Settings { scan_mode: Settings::default().scan_mode, ..self }
     }
 
-    /// Brings choices saved by an older build up to date.
+    /// Brings choices saved by an older build up to date. Revision 1 files
+    /// name protocols and ports the CLI no longer carries; the fields fall
+    /// back to their defaults through serde, and 2 pins MASQUE H2 on IPv4.
     fn upgrade(self) -> Settings {
-        // 1: Balanced became the scan everyone starts on.
-        Settings { scan_mode: ScanMode::Balanced, revision: REVISION, ..self }
+        Settings {
+            protocol: Protocol::MasqueH2,
+            ip_version: IpVersion::V4,
+            revision: REVISION,
+            ..self
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -178,43 +143,40 @@ mod tests {
 
     #[test]
     fn noize_from_the_other_vocabulary_falls_back() {
-        let settings = Settings { protocol: Protocol::WireGuard, noize: Noize::Gfw, ..Settings::default() };
-        assert_eq!(settings.effective_noize(), Noize::Amnezia);
-        let masque = settings.with_protocol(Protocol::MasqueH2);
-        assert_eq!(masque.effective_noize(), Noize::Gfw);
+        let settings = Settings { noize: Noize::Amnezia, ..Settings::default() };
+        assert_eq!(settings.effective_noize(), Noize::Firewall);
+        assert_eq!(Settings::default().effective_noize(), Noize::Firewall);
     }
 
     #[test]
-    fn older_settings_move_to_the_balanced_scan_once() {
-        let old: Settings = serde_json::from_str(r#"{"scan_mode":"turbo"}"#).unwrap();
-        assert_eq!(old.revision, 0);
+    fn older_settings_move_to_masque_h2_on_ipv4_once() {
+        let old: Settings = serde_json::from_str(r#"{"protocol":"wire-guard","ip_version":"v6","revision":1}"#).unwrap();
         let upgraded = old.upgrade();
-        assert_eq!(upgraded.scan_mode, ScanMode::Balanced);
+        assert_eq!(upgraded.protocol, Protocol::MasqueH2);
+        assert_eq!(upgraded.ip_version, IpVersion::V4);
         assert_eq!(upgraded.revision, REVISION);
-        let chosen: Settings = serde_json::from_str(r#"{"scan_mode":"turbo","revision":1}"#).unwrap();
-        assert_eq!(chosen.scan_mode, ScanMode::Turbo);
+        let chosen: Settings = serde_json::from_str(r#"{"revision":2}"#).unwrap();
+        assert!(!chosen.fragment);
     }
 
     #[test]
     fn only_the_scan_is_forced() {
         let chosen: Settings = serde_json::from_str(
-            r#"{"scan_mode":"ironclad","noize":"gfw","fragment":true,"pinned_peer":"1.2.3.4:5","auto_tune":false,"tun":true,"revision":1}"#,
+            r#"{"scan_mode":"ironclad","noize":"gfw","fragment":true,"pinned_peer":"1.2.3.4:5","auto_tune":false,"revision":2}"#,
         )
         .unwrap();
         let auto = chosen.automatic();
         assert_eq!(auto.scan_mode, ScanMode::Smart);
         assert!(!auto.auto_tune && auto.fragment && auto.pinned_peer == "1.2.3.4:5");
-        assert!(auto.tun);
+        assert_eq!(auto.protocol, Protocol::MasqueH2, "a save cannot switch the transport");
         assert!(Settings::default().auto_tune, "a fresh install starts automatic");
     }
 
     #[test]
     fn missing_fields_take_their_defaults() {
-        let settings: Settings = serde_json::from_str(r#"{"protocol":"wire-guard"}"#).unwrap();
-        assert_eq!(settings.protocol, Protocol::WireGuard);
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.protocol, Protocol::MasqueH2);
         assert_eq!(settings.socks_port, 1819);
-        assert!(settings.region_unlock);
-        assert!(settings.proxy_per_app);
-        assert!(!settings.per_app_except);
+        assert_eq!(settings.ip_version, IpVersion::V4);
     }
 }

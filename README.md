@@ -1,41 +1,94 @@
 # Freeport
 
 A VPN for Cloudflare WARP, built for networks that block it: an Android app
-and a desktop app for Windows, macOS and Linux (`desktop/`). Per-app routing,
-several transports, and Psiphon, Tor and public V2Ray configs for when
-Cloudflare itself is out of reach.
+(`app/`) and a Linux command-line tool (`desktop/`). One transport — MASQUE
+H2 — one public SOCKS5 port, no interface to click through.
 
-The interface ships in English, Persian, Kurdish (Sorani), Kurdish
-(Kurmanji) and Simplified Chinese, on both apps. Chinese was added in
-Android 3.3.2 and Desktop 1.3.2.
+## The Linux CLI
 
-## What it does
+One binary, one command. It connects through Cloudflare WARP over MASQUE H2
+(HTTP/2 on TCP 443, the most reliable path on networks that block WARP) and
+serves a SOCKS5 proxy while it runs:
+
+```bash
+./freeport
+```
+
+- **Public by default**: the proxy listens on `0.0.0.0:1819`, so other
+  machines on the network — not only this one — can point at it. `--bind
+  127.0.0.1` keeps it local; `--port` moves it.
+- **The port opens itself**: on start, ufw or firewalld gets an allow rule
+  for the port when either is present and the rights allow it; otherwise the
+  log prints the command to run by hand. `--no-firewall` skips this.
+- **IPv4 only**: the tunnel, the edge scan and the listener all speak IPv4.
+- **SOCKS only**: no TUN interface, no system proxy, no HTTP proxy — clients
+  talk SOCKS5 to port 1819, everything else is left to the OS.
+- **No window**: logs to stdout, stops cleanly on Ctrl-C or SIGTERM.
+
+Point anything that speaks SOCKS5 at `socks5://<this machine>:1819` — a
+browser's proxy field, `curl --socks5 <host>:1819 https://example.com`, or
+the Happ app on a phone — and its traffic rides the tunnel.
+
+The reconnect loop never gives up on its own: drops usually come from a
+network change and fix themselves, so it retries with a backoff until told
+to stop.
+
+### Install
+
+Grab `freeport-<version>-linux-x64` from a
+[release](https://github.com/kiantaei/freeport-linux/releases), mark it
+executable and run it. It is built on ubuntu-22.04, so it needs a glibc of
+2.35 or newer — Ubuntu 22.04, Debian 12 and anything after that. There is no
+other packaging: one file, one command.
+
+### Building
+
+Needs Rust (1.75+), Go, CMake and libclang (BoringSSL's build and bindgen
+want them):
+
+```bash
+sudo apt install golang-go cmake libclang-dev
+desktop/scripts/fetch-core.sh
+cd desktop && cargo build --release -p freeport-cli
+```
+
+The binary lands in `desktop/target/release/freeport`. Releases are built by
+GitHub Actions when a `desktop-*` release is published.
+
+### What was removed in 1.5.0
+
+The desktop app used to be a Tauri window with Auto, MASQUE, MASQUE H3,
+WireGuard, Warp in Warp, V2Ray, Psiphon and Tor transports, TUN mode, system
+proxy, per-app routing and Wi-Fi sharing. 1.5.0 keeps only MASQUE H2 and the
+SOCKS front: the GUI, the other transports, TUN, the system-proxy bridges and
+the embedded Psiphon, Arti, Snowflake, sing-box and Xray helpers are gone
+from the code and the binary. With Cloudflare unreachable on MASQUE H2 there
+is no fallback transport — the CLI keeps retrying.
+
+## The Android app
+
+The phone app keeps everything the desktop used to have: the four WARP
+transports, Psiphon, Tor, public V2Ray configs, per-app routing and the
+interface in English, Persian, Kurdish (Sorani), Kurdish (Kurmanji) and
+Simplified Chinese.
 
 | Screen | |
 |---|---|
 | **Connect** | One button that fills as the connection is made — the scan's real progress while it looks for a route, then a closed green ring once traffic is flowing. The four transports below it. |
 | **Settings** | Routing (whole device or chosen apps) · scan mode, obfuscation, IP family · language · advanced core flags, folded away · about |
+| **Log** | The app's own steps and the core's, in the order they happened |
 
 If a transport stops getting through, the app moves to another on its own
 after a couple of failed attempts, and returns to the chosen one once a
 connection holds. The order is deliberate: when MASQUE over QUIC is being
 dropped, the next thing tried is WireGuard rather than the other MASQUE.
-| **Log** | The app's own steps and the core's, in the order they happened |
 
-## Transports
-
-| Card | Core transport | CLI equivalent |
-|---|---|---|
-| Warp in Warp | nested wireguard | `--gool` |
-| MASQUE | `masque` | `--masque` |
-| MASQUE H2 | `masque` over HTTP/2 | `--masque --h2` |
-| WireGuard | `wg` | `--wg` |
-
-MASQUE and WireGuard are driven step by step through the core's C API
-(`warp_identity_open` → `warp_scan_start` → `warp_tunnel_start`), which
-is what lets the UI show real scan progress. Warp in Warp has no step-API
-equivalent — `Transport` in the core knows only masque and wireguard — so it
-is handed to `warp_core_start` with CLI arguments instead.
+| Card | Core transport |
+|---|---|
+| Warp in Warp | nested wireguard |
+| MASQUE | `masque` |
+| MASQUE H2 | `masque` over HTTP/2 |
+| WireGuard | `wg` |
 
 Every connection scans afresh. The core's `*-lastconn.toml` is removed before
 each attempt and `--no-quick-reconnect` is passed: reusing the last gateway
@@ -60,7 +113,7 @@ missing half:
 Each session takes the first free local port from 1819 upward, because a
 cancelled core job does not always release the one it had.
 
-## Building
+## Building the Android app
 
 Needs Android Studio (or the command line tools) with a JDK 17 or 21.
 
@@ -102,59 +155,14 @@ keyAlias=freeport
 keyPassword=…
 ```
 
-## Building the desktop app
-
-The desktop app is Tauri (Rust) in `desktop/`, wrapping the same core the
-Android app carries, as a Rust crate instead of a C library. Needs Rust,
-Go and Node; Linux also wants the GTK/WebKit stack the window runs on:
-
-```bash
-sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev \
-  libayatana-appindicator3-dev librsvg2-dev patchelf file
-```
-
-The helper programs are built and embedded first — Psiphon (required), then
-Arti with Snowflake, sing-box and Xray (optional; without them Tor, TUN mode
-and V2Ray report themselves as missing from the build):
-
-```bash
-desktop/scripts/fetch-core.sh
-desktop/scripts/build-psiphon.sh amd64
-desktop/scripts/build-tor.sh x86_64-unknown-linux-gnu
-desktop/scripts/build-singbox.sh x86_64-unknown-linux-gnu
-desktop/scripts/build-xray.sh x86_64-unknown-linux-gnu
-```
-
-```bash
-cd desktop/app && npx -y @tauri-apps/cli@2 build
-```
-
-On Linux the system proxy is set through gsettings on the GNOME-family
-desktops and through `kioslaverc` on KDE Plasma; per-app routing reads the
-`.desktop` launchers; and TUN mode asks polkit for its rights, which is the
-same password prompt the other platforms get from their own systems. The
-releases are built by GitHub Actions when a `desktop-*` release is published:
-DMGs for macOS (arm64 and Intel), an NSIS installer for Windows, and an
-AppImage, a deb, an rpm and a pacman package for Linux x64.
-
-On Arch the pacman package installs in one step, no packaging tool needed:
-
-```bash
-sudo pacman -U freeport-<version>-linux-x64.pkg.tar.zst
-```
-
-## The local proxy ports
-
-While Freeport is connected it serves a SOCKS5 proxy on `127.0.0.1:1819` and
-an HTTP proxy on `127.0.0.1:1820`; both are editable in Settings, and the
-system-proxy, per-app and TUN modes all point at the same pair. Any client
-that speaks SOCKS5 can ride the tunnel through that port — set it to
-`socks5://127.0.0.1:1819` (that is how the Happ app is meant to be pointed
-at Freeport) — and its traffic moves through Freeport's core like the rest.
-
 ## Layout
 
 ```
+desktop/                  the Linux CLI
+├── cli/src/main.rs       the command: flags, logging, firewall, signals
+├── engine/               route discovery, the MASQUE H2 tunnel, the SOCKS front
+└── scripts/fetch-core.sh puts the core sources next to this repository
+
 app/src/main/
 ├── cpp/warp_jni.c          JNI shim over the core's C API, plus its log pipe
 ├── jniLibs/                  the three native libraries (built, not in git)

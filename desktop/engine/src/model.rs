@@ -1,8 +1,12 @@
-//! The choices Freeport offers, written as the strings the core matches on.
+//! The choices the core's api speaks, written as the strings it matches on.
 //!
-//! `Transport::parse`, `ScanMode::parse` and `noize::from_profile` all fall
-//! back to a default on text they do not know, so a renamed wire value would
-//! silently change behaviour. Keep them byte-identical to the Android app.
+//! The CLI runs MASQUE H2 only; the other names stay because `Settings`
+//! files, the shared edge board and the tuner key on them, and because the
+//! wire strings have to stay byte-identical to the Android app's.
+//!
+//! `Transport::parse` and `ScanMode::parse` fall back to a default on text
+//! they do not know, so a renamed wire value would silently change
+//! behaviour. Keep them byte-identical to the Android app.
 
 use serde::{Deserialize, Serialize};
 
@@ -75,16 +79,7 @@ impl Protocol {
         }
     }
 
-    /// Psiphon and Tor leave from abroad on their own, without Cloudflare.
-    pub fn is_direct(self) -> bool {
-        matches!(self, Protocol::Configs | Protocol::Mine | Protocol::Psiphon | Protocol::Tor)
-    }
-
-    /// One of the V2Ray tab's: the person's own configs or the public pool, never Home's.
-    pub fn is_v2ray(self) -> bool {
-        matches!(self, Protocol::Configs | Protocol::Mine)
-    }
-
+    /// Only MASQUE H2 rides TCP; the rest of the core's transports do not.
     pub fn is_tcp(self) -> bool {
         self == Protocol::MasqueH2
     }
@@ -100,22 +95,6 @@ impl Protocol {
         match self {
             Protocol::WireGuard | Protocol::Gool => &Noize::WIREGUARD,
             _ => &Noize::MASQUE,
-        }
-    }
-
-    /// The other transports, least like the chosen one first.
-    pub fn alternatives(self) -> &'static [Protocol] {
-        match self {
-            Protocol::Auto => &[],
-            Protocol::Gool => &[Protocol::MasqueH3, Protocol::WireGuard, Protocol::MasqueH2],
-            Protocol::MasqueH3 => &[Protocol::WireGuard, Protocol::MasqueH2, Protocol::Gool],
-            Protocol::MasqueH2 => &[Protocol::MasqueH3, Protocol::WireGuard, Protocol::Gool],
-            Protocol::WireGuard => &[Protocol::MasqueH3, Protocol::MasqueH2, Protocol::Gool],
-            // V2Ray keeps its own path: it never falls back to the WARP protocols.
-            Protocol::Configs => &[],
-            Protocol::Mine => &[Protocol::Configs],
-            Protocol::Psiphon => &[Protocol::MasqueH2, Protocol::MasqueH3, Protocol::WireGuard, Protocol::Tor],
-            Protocol::Tor => &[Protocol::Psiphon, Protocol::MasqueH2],
         }
     }
 
@@ -242,20 +221,6 @@ impl IpVersion {
     }
 }
 
-/// Exit countries offered for region unlock; empty means Psiphon's choice.
-pub const EXIT_COUNTRIES: [&str; 11] = ["", "DE", "NL", "US", "GB", "FR", "CA", "SE", "CH", "JP", "SG"];
-
-/// Countries Anthropic, OpenAI and most licensed services refuse. An exit
-/// that lands in one of them is no unlock at all.
-pub const REFUSED_COUNTRIES: [&str; 11] = ["IR", "CN", "HK", "MO", "RU", "BY", "KP", "SY", "CU", "VE", "AF"];
-
-/// Where to retry when Psiphon's own pick lands in a refused country.
-pub const FALLBACK_EXIT: &str = "DE";
-
-pub fn is_refused(country: &str) -> bool {
-    REFUSED_COUNTRIES.contains(&country)
-}
-
 pub fn flag(country: &str) -> String {
     let letters: Vec<char> = country.chars().filter(|c| c.is_ascii_alphabetic()).collect();
     if letters.len() != 2 {
@@ -265,11 +230,6 @@ pub fn flag(country: &str) -> String {
         .iter()
         .filter_map(|c| char::from_u32(0x1F1E6 + (c.to_ascii_uppercase() as u32 - 'A' as u32)))
         .collect()
-}
-
-pub fn cycle<T: Copy + PartialEq>(items: &[T], current: T) -> T {
-    let index = items.iter().position(|item| *item == current).unwrap_or(0);
-    items[(index + 1) % items.len()]
 }
 
 #[cfg(test)]
@@ -296,18 +256,5 @@ mod tests {
     fn flags_are_regional_indicators() {
         assert_eq!(flag("de"), "🇩🇪");
         assert_eq!(flag(""), "");
-    }
-
-    #[test]
-    fn cycling_wraps_around() {
-        assert_eq!(cycle(&Protocol::ALL, Protocol::Gool), Protocol::Configs);
-        assert_eq!(cycle(&Protocol::ALL, Protocol::Tor), Protocol::Auto);
-        assert_eq!(cycle(&EXIT_COUNTRIES, "SG"), "");
-    }
-
-    #[test]
-    fn iran_is_refused_and_germany_is_not() {
-        assert!(is_refused("IR"));
-        assert!(!is_refused("DE"));
     }
 }

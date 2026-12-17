@@ -163,33 +163,6 @@ impl Core {
         });
         CoreJob { cancel, handle }
     }
-
-    /// Warp in warp, run by the core's own CLI path end to end.
-    pub fn start_managed(&self, settings: &Settings, socks_port: u16) -> Result<CoreJob> {
-        let config = settings::sub_dir("identity")?.join("warp.toml");
-        let mut args: Vec<String> = vec![
-            "--gool-classic".into(),
-            "--scan".into(),
-            settings.scan_mode.wire_for(Protocol::Gool).into(),
-            "--noize".into(),
-            settings.effective_noize().wire().into(),
-            "--ip".into(),
-            settings.ip_version.wire().into(),
-            "--bind".into(),
-            format!("127.0.0.1:{socks_port}"),
-            "--keepalive".into(),
-            settings.keepalive_secs.to_string(),
-            "--config".into(),
-            config.to_string_lossy().into_owned(),
-            "--no-quick-reconnect".into(),
-        ];
-        if let Some(peer) = pinned(settings) {
-            args.extend(["--wiw-outer".into(), peer.to_string()]);
-        }
-        let cancel = Cancel::new();
-        let handle = tokio::spawn(async move { warp::run_with(args).await.map_err(|e| anyhow!("{e}")) });
-        Ok(CoreJob { cancel, handle })
-    }
 }
 
 fn pinned(settings: &Settings) -> Option<SocketAddr> {
